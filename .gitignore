@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
+
+# Evidence and local databases never go into git
+data/*
+!data/.gitkeep
+*.sqlite
+*.db
