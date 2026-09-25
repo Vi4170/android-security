@@ -116,10 +116,10 @@ def _dt(text: str | None) -> datetime | None:
     return datetime.fromisoformat(text) if text else None
 
 
-def _safe(value) -> str:
-    """Caller-supplied identifiers go into the audit log escaped and bounded."""
+def _safe(value, limit: int = 64) -> str:
+    """Audit values (which may carry adb or device output) are stored escaped and bounded."""
     text = str(value)
-    return text if text.isprintable() and len(text) <= 64 else ascii(text)[:64]
+    return text if text.isprintable() and len(text) <= limit else ascii(text)[:limit]
 
 
 def parse_target_id(ref: str) -> int:
@@ -283,7 +283,7 @@ class TargetStore:
             "INSERT INTO audit_log (timestamp, target_ref, action, operation, result, reason)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (_ts(now), _safe(target_ref), action, _safe(operation) if operation else None,
-             result, reason),
+             result, _safe(reason, 1000)),
         )
 
     def audit_entries(self, target_ref: str | None = None, limit: int = 50) -> list[dict]:

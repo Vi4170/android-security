@@ -6,11 +6,12 @@ explicitly authorized to test. There is no cloud component.
 
 ## Status
 
-It discovers devices through `adb devices -l` and keeps a local register of
-enrolled targets with their authorization, scope, and an audit log. It does
-not yet run any assessment operation. There is no exploitation, credential extraction, persistence, stealth, or arbitrary
-command execution. Any intrusive operation added later must require explicit
-user confirmation.
+It discovers devices through `adb devices -l`, keeps a local register of
+enrolled targets with their authorization, scope and an audit log, and
+collects read-only device information (build and identity properties) from
+authorized targets as hashed evidence. There is no exploitation, credential
+extraction, persistence, stealth, or arbitrary command execution. Any
+intrusive operation added later must require explicit user confirmation.
 
 ## Requirements
 
@@ -66,6 +67,34 @@ days. `target check` exits with `0` when authorized and `3` when denied.
 
 Data is stored in `data/targets.sqlite` (git-ignored). To use a different
 location, set `ANDROID_SECURITY_LAB_DATA` or pass `--db PATH`.
+
+### Device information
+
+```sh
+python -m android_security_lab device info T001            # or: device info --serial ABC123456
+python -m android_security_lab device info T001 --json --no-save
+```
+
+This only runs `adb devices -l` and `adb -s <serial> shell getprop <key>`,
+and only for a fixed list of properties: model, product (`ro.product.name`),
+device, manufacturer, Android release, SDK, build ID, build fingerprint and
+security patch level. Nothing is collected unless all of the following hold:
+
+- the target is authorized, unexpired, and has `device_info` in its scope;
+- a device with the target's serial is connected and ready; and
+- the target has an enrolled model and product, and the device matches them.
+
+**What is used for matching:** serial, model and product, as `adb devices -l`
+reports them. **What is only collected:** everything else, including the
+build fingerprint, which is recorded as evidence and never used to decide
+whether an operation is allowed. None of these values proves identity,
+because a device can report whatever it likes.
+
+Each collection is saved to `data/evidence/<target>/<utc-time>-device-info.json`
+along with the SHA-256 of its canonical JSON. The hash is also written to the
+audit log. Exit codes: `0` means collected, `1` means an error, or that
+getprop disagreed with the identity adb reported (the evidence is still
+saved), `2` means adb was not found, and `3` means denied (nothing collected).
 
 ## Layout
 

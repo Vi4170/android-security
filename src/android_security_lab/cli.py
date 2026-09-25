@@ -17,6 +17,13 @@ from .authorization import (
     parse_operations,
     utcnow,
 )
+from .acquisition.device_info import PROPERTIES, collect_device_info
+from .authorization.session import (
+    AuthorizationDenied,
+    SessionExpired,
+    open_device_session,
+    open_device_session_for_serial,
+)
 from .authorization.store import parse_target_id, validate_grant
 from .device import AdbError, AdbNotFoundError, Device, DeviceState, list_devices
 
@@ -32,6 +39,7 @@ EXIT_ADB_NOT_FOUND = 2
 EXIT_DENIED = 3
 
 OPERATIONS = ", ".join(op.value for op in Operation)
+INFO_LABELS = {"device": "Device codename", "sdk": "SDK level", "build_id": "Build ID"}
 
 
 def _enrollment(serials: list[str]) -> dict[str, str]:
@@ -78,6 +86,54 @@ def cmd_device_list(args: argparse.Namespace) -> int:
         print(f"{d.serial:<24} {d.raw_state:<16} {d.model or '-':<20} {target:<20} "
               f"{HINTS.get(d.state, '')}")
     return 0
+
+
+def cmd_device_info(args: argparse.Namespace) -> int:
+    try:
+        with TargetStore(args.db or config.targets_db()) as store:
+            if args.serial:
+                session = open_device_session_for_serial(store, args.serial, Operation.DEVICE_INFO)
+            else:
+                session = open_device_session(store, args.target_id, Operation.DEVICE_INFO)
+            evidence = collect_device_info(session)
+    except AuthorizationDenied as exc:
+        print(f"DENIED\nreason: {exc.result.reason}", file=sys.stderr)
+        if "not connected" in exc.result.reason:
+            print("No authorized target device is currently connected.", file=sys.stderr)
+        print("Nothing was collected.", file=sys.stderr)
+        return EXIT_DENIED
+    except AdbNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ADB_NOT_FOUND
+    except (AdbError, TargetError, SessionExpired) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    record = evidence.record
+    saved = None if args.no_save else evidence.save(
+        datetime.fromisoformat(record["collected_at"]))
+    if args.json:
+        print(json.dumps({"sha256": evidence.sha256, "saved": str(saved) if saved else None,
+                          "record": record}, indent=2))
+    else:
+        observed = record["identity"]["observed"]
+        rows = [
+            ("Target", f"{record['target_id']}  (status {record['status']})"),
+            ("Serial", f"{observed['serial']}  state={observed['state']}"),
+            ("Identity", "serial, model and product match the enrolled target"),
+            ("", "(as reported by adb; this is not proof against spoofing)"),
+        ]
+        for field, key in PROPERTIES.items():
+            value = record["properties"][key]
+            rows.append((INFO_LABELS.get(field, field.replace("_", " ").capitalize()),
+                         value if value is not None else f"({record['problems'][key]})"))
+        rows += [("Collected at", record["collected_at"]), ("SHA-256", evidence.sha256),
+                 ("Saved to", str(saved) if saved else "(not saved: --no-save)")]
+        for label, value in rows:
+            print(f"{label + ':' if label else '':<20}{value}")
+        for warning in record["warnings"]:
+            print(f"WARNING: {warning}")
+    return EXIT_ERROR if record["status"] == "inconsistent" else 0
 
 
 # -- target commands -------------------------------------------------------------
@@ -283,6 +339,21 @@ def build_parser() -> argparse.ArgumentParser:
     dlist = device_sub.add_parser("list", help="list devices visible to adb")
     dlist.add_argument("--json", action="store_true", help="machine-readable output")
     dlist.set_defaults(func=cmd_device_list)
+    dinfo = device_sub.add_parser(
+        "info", help="collect read-only device information from an authorized target",
+        description="Collect read-only build/identity properties (fixed getprop allowlist) "
+                    "from the connected device of an authorized target. The target must be "
+                    "authorized for device_info, unexpired, and bound to a model/product that "
+                    "the connected device matches; otherwise nothing is collected. The result "
+                    "is hashed (SHA-256) and saved under data/evidence/. Exit codes: 0 "
+                    "collected, 1 error or identity inconsistency, 2 adb not found, 3 denied.")
+    which = dinfo.add_mutually_exclusive_group(required=True)
+    which.add_argument("target_id", nargs="?", help="target ID, e.g. T001")
+    which.add_argument("--serial", help="start from a connected device's serial instead")
+    dinfo.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    dinfo.add_argument("--json", action="store_true", help="machine-readable output")
+    dinfo.add_argument("--no-save", action="store_true", help="do not write an evidence file")
+    dinfo.set_defaults(func=cmd_device_info)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", help=f"target database (default: {config.targets_db()})")

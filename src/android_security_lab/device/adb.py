@@ -113,22 +113,34 @@ def parse_devices_output(output: str) -> list[Device]:
     return devices
 
 
-def run_adb_devices(adb: Path, timeout: float = 15.0) -> str:
+def run_adb(adb: Path, args: list[str], timeout: float = 15.0) -> str:
+    """Run adb with a fixed argument list: no shell, always a timeout.
+
+    Only two callers are sanctioned (enforced by tests/test_boundaries.py): device
+    discovery below, and authorization.session.DeviceSession, which runs device commands
+    only after the authorization gate has passed.
+    """
     try:
         result = subprocess.run(
-            [str(adb), "devices", "-l"],
+            [str(adb), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise AdbError(f"adb devices timed out after {timeout}s") from exc
+        raise AdbError(f"adb {' '.join(args)} timed out after {timeout}s") from exc
     except OSError as exc:
         raise AdbError(f"failed to run {adb}: {exc}") from exc
     if result.returncode != 0:
-        raise AdbError(f"adb devices exited {result.returncode}: {result.stderr.strip()}")
+        raise AdbError(f"adb {' '.join(args)} exited {result.returncode}: {result.stderr.strip()}")
     return result.stdout
+
+
+def run_adb_devices(adb: Path, timeout: float = 15.0) -> str:
+    return run_adb(adb, ["devices", "-l"], timeout)
 
 
 def list_devices(adb: Path | None = None) -> list[Device]:
