@@ -40,12 +40,22 @@ run against them until you authorize them explicitly. Every authorization has
 an expiry date and a scope (the operations it allows).
 
 ```sh
-python -m android_security_lab target add --serial ABC123456 --name "My Android Tablet"     --scope "Security testing of this device and its installed applications."     --operations device_info,package_enumeration
+python -m android_security_lab target add --serial ABC123456 --name "My Android Tablet" \
+    --scope "Security testing of this device and its installed applications." \
+    --operations device_info,package_enumeration --from-adb
 python -m android_security_lab target authorize T001 --days 30   # type T001 to confirm
-python -m android_security_lab target check T001 --operation device_info
+python -m android_security_lab target check T001 --operation device_info --connected
+python -m android_security_lab target scope T001 --operations device_info   # asks to confirm
 python -m android_security_lab target revoke T001 --reason "engagement ended"
 python -m android_security_lab target list | show T001 | audit T001
 ```
+
+`--from-adb` binds the target to the model and product that `adb devices -l`
+reports for the device. You can also give them yourself with `--model` and
+`--product`. Once a target is bound, the gate refuses any connected device
+whose serial, model or product doesn't match. This catches a wrong device
+being plugged in, but it is not proof of identity: a hostile device can
+report any value it likes.
 
 The possible states are `pending`, `authorized`, `expired` (set automatically
 once the expiry time passes) and `revoked` (permanent: to test the device

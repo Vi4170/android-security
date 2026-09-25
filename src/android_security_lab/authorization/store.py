@@ -4,6 +4,9 @@ A target is an ADB serial the user has explicitly enrolled. Enrolling never
 authorizes: new targets start PENDING, and only `authorize()` grants access,
 for a bounded time and an explicit set of operations.
 
+A target may also be bound to the model/product adb reports for it; the gate
+then refuses a connected device whose identity does not match.
+
 State transitions:
     (add)                         -> pending
     pending | expired | authorized -> authorized   (authorize / renew)
@@ -68,6 +71,8 @@ class Target:
     notes: str
     created_at: datetime
     updated_at: datetime
+    device_model: str = ""  # identity binding from `adb devices -l`; empty = not bound
+    device_product: str = ""
 
     @property
     def target_id(self) -> str:
@@ -86,6 +91,8 @@ class Target:
             "scope_statement": self.scope_statement,
             "operations": sorted(op.value for op in self.operations),
             "notes": self.notes,
+            "device_model": self.device_model,
+            "device_product": self.device_product,
             "created_at": ts(self.created_at),
             "updated_at": ts(self.updated_at),
         }
@@ -165,6 +172,13 @@ def _clean(value: str, field: str, max_len: int, required: bool = False) -> str:
     return value
 
 
+def _prop(value: str, field: str) -> str:
+    value = _clean(value, field, 64)
+    if any(c.isspace() for c in value):  # adb -l property values never contain spaces
+        raise TargetError(f"{field} may not contain spaces")
+    return value
+
+
 def validate_serial(serial: str) -> str:
     serial = (serial or "").strip()
     if not SERIAL_RE.fullmatch(serial):
@@ -207,6 +221,10 @@ MIGRATIONS = [
         BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
     CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
         BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+    """,
+    """
+    ALTER TABLE targets ADD COLUMN device_model TEXT NOT NULL DEFAULT '';
+    ALTER TABLE targets ADD COLUMN device_product TEXT NOT NULL DEFAULT '';
     """,
 ]
 
@@ -304,6 +322,8 @@ class TargetStore:
             notes=row["notes"],
             created_at=_dt(row["created_at"]),
             updated_at=_dt(row["updated_at"]),
+            device_model=row["device_model"],
+            device_product=row["device_product"],
         )
 
     def _fetch(self, target_id: int) -> Target:
@@ -350,8 +370,8 @@ class TargetStore:
     # -- writes ------------------------------------------------------------
 
     def add(self, adb_serial: str, name: str, description: str = "", scope_statement: str = "",
-            operations: str | Iterable[str] = (), notes: str = "",
-            now: datetime | None = None) -> Target:
+            operations: str | Iterable[str] = (), notes: str = "", device_model: str = "",
+            device_product: str = "", now: datetime | None = None) -> Target:
         """Enroll a target. It starts PENDING; this never authorizes anything."""
         now = require_aware(now or utcnow())
         ref = str(adb_serial)
@@ -365,14 +385,16 @@ class TargetStore:
                 _clean(scope_statement, "scope statement", 1000),
                 _ops_text(parse_operations(operations)),
                 _clean(notes, "notes", 2000),
+                _prop(device_model, "model"),
+                _prop(device_product, "product"),
                 _ts(now),
                 _ts(now),
             )
             try:
                 cur = self.conn.execute(
                     "INSERT INTO targets (adb_serial, name, description, scope_statement,"
-                    " operations, notes, created_at, updated_at, status)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+                    " operations, notes, device_model, device_product, created_at, updated_at,"
+                    " status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
                     values,
                 )
             except sqlite3.IntegrityError:
@@ -409,6 +431,35 @@ class TargetStore:
             return self._fetch(target.id), f"authorized until {_ts(expires)} for {_ops_text(ops)}"
 
         return self._change("TARGET_AUTHORIZED", ref, now, apply)
+
+    def set_scope(self, ref: str, operations: str | Iterable[str] | None = None,
+                  scope_statement: str | None = None, now: datetime | None = None) -> Target:
+        """Replace a target's operations and/or scope statement. Status and expiry are unchanged;
+        an authorized target left with no operations is denied everything."""
+        now = require_aware(now or utcnow())
+        self._expire_due(now)
+
+        def apply():
+            if operations is None and scope_statement is None:
+                raise TargetError("nothing to change: give operations and/or a scope statement")
+            target = self._fetch(parse_target_id(ref))
+            if target.status is Status.REVOKED:
+                raise TargetError(f"{target.target_id} is revoked")
+            ops = target.operations if operations is None else parse_operations(operations)
+            statement = (target.scope_statement if scope_statement is None
+                         else _clean(scope_statement, "scope statement", 1000))
+            self.conn.execute(
+                "UPDATE targets SET operations = ?, scope_statement = ?, updated_at = ?"
+                " WHERE id = ?",
+                (_ops_text(ops), statement, _ts(now), target.id),
+            )
+            reason = (f"operations {_ops_text(target.operations) or '(none)'}"
+                      f" -> {_ops_text(ops) or '(none)'}")
+            if statement != target.scope_statement:
+                reason += "; scope statement updated"
+            return self._fetch(target.id), reason
+
+        return self._change("TARGET_SCOPE_CHANGED", ref, now, apply)
 
     def revoke(self, ref: str, reason: str = "", now: datetime | None = None) -> Target:
         now = require_aware(now or utcnow())

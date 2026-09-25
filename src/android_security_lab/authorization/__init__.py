@@ -1,6 +1,6 @@
 """Target enrollment, authorization state, scope, and the authorization gate."""
 
-from .gate import AuthorizationResult, Decision, authorize_operation
+from .gate import AuthorizationResult, Decision, authorize_operation, identity_mismatch
 from .store import (
     MAX_AUTHORIZATION,
     Operation,
@@ -24,6 +24,7 @@ __all__ = [
     "TargetNotFound",
     "TargetStore",
     "authorize_operation",
+    "identity_mismatch",
     "parse_operations",
     "utcnow",
 ]

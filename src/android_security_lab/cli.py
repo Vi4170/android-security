@@ -18,7 +18,7 @@ from .authorization import (
     utcnow,
 )
 from .authorization.store import parse_target_id, validate_grant
-from .device import AdbError, AdbNotFoundError, DeviceState, list_devices
+from .device import AdbError, AdbNotFoundError, Device, DeviceState, list_devices
 
 HINTS = {
     DeviceState.UNAUTHORIZED: "accept the USB debugging prompt on the device",
@@ -86,7 +86,8 @@ def _fmt(dt: datetime | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M UTC") if dt else "-"
 
 
-def _confirm(args: argparse.Namespace, target_id: str, summary: str) -> bool:
+def _confirm(args: argparse.Namespace, store: TargetStore, target_id: str, action: str,
+             summary: str) -> bool:
     print(summary)
     if args.yes:
         return True
@@ -95,9 +96,23 @@ def _confirm(args: argparse.Namespace, target_id: str, summary: str) -> bool:
     except EOFError:
         answer = ""
     if answer.strip().upper() != target_id:
+        store.record_audit(utcnow(), target_id, action, "cancelled",
+                           "confirmation did not match; nothing changed")
         print("aborted: confirmation did not match; nothing changed", file=sys.stderr)
         return False
     return True
+
+
+def _connected(serial: str) -> Device:
+    """The device adb currently reports for `serial`."""
+    try:
+        devices = list_devices()
+    except (AdbNotFoundError, AdbError) as exc:
+        raise TargetError(str(exc)) from None
+    for d in devices:
+        if d.serial == serial:
+            return d
+    raise TargetError(f"device {serial} is not connected (see `device list`)")
 
 
 def cmd_target_list(args, store: TargetStore) -> int:
@@ -125,6 +140,7 @@ def _show(t) -> None:
     print(f"Expires at:    {_fmt(t.expires_at)}")
     print(f"Scope:         {t.scope_statement or '-'}")
     print(f"Operations:    {', '.join(sorted(o.value for o in t.operations)) or '(none)'}")
+    print(f"Bound to:      model={t.device_model or '-'} product={t.device_product or '-'}")
     print(f"Notes:         {t.notes or '-'}")
     print(f"Created:       {_fmt(t.created_at)}")
     print(f"Updated:       {_fmt(t.updated_at)}")
@@ -140,9 +156,21 @@ def cmd_target_show(args, store: TargetStore) -> int:
 
 
 def cmd_target_add(args, store: TargetStore) -> int:
+    model, product = args.model, args.product
+    if args.from_adb:
+        if model or product:
+            raise TargetError("use either --from-adb or --model/--product, not both")
+        device = _connected(args.serial)
+        model, product = device.properties.get("model", ""), device.properties.get("product", "")
+        if not (model or product):
+            raise TargetError(f"adb reports no model/product for {args.serial} "
+                              f"(state: {device.raw_state}); is USB debugging authorized?")
     t = store.add(args.serial, args.name, description=args.description,
-                  scope_statement=args.scope, operations=args.operations, notes=args.notes)
+                  scope_statement=args.scope, operations=args.operations, notes=args.notes,
+                  device_model=model, device_product=product)
     print(f"Enrolled {t.target_id} ({t.adb_serial}) as PENDING. It is NOT authorized.")
+    if not (t.device_model or t.device_product):
+        print("Note: not bound to a device model/product; only the serial identifies it.")
     print(f"Authorize it with: target authorize {t.target_id} --days N")
     return 0
 
@@ -150,8 +178,9 @@ def cmd_target_add(args, store: TargetStore) -> int:
 def cmd_target_authorize(args, store: TargetStore) -> int:
     now = utcnow()
     if args.until:
+        until = args.until[:-1] + "+00:00" if args.until.endswith(("Z", "z")) else args.until
         try:
-            expires = datetime.fromisoformat(args.until)
+            expires = datetime.fromisoformat(until)
         except ValueError:
             raise TargetError(f"--until is not an ISO 8601 time: {args.until!r}") from None
     else:
@@ -163,7 +192,7 @@ def cmd_target_authorize(args, store: TargetStore) -> int:
                f"  operations: {', '.join(sorted(o.value for o in ops))}\n"
                f"  expires:    {_fmt(expires)}\n"
                "Only authorize devices you own or have written permission to test.")
-    if not _confirm(args, t.target_id, summary):
+    if not _confirm(args, store, t.target_id, "TARGET_AUTHORIZED", summary):
         return EXIT_ERROR
     t = store.authorize(t.target_id, expires, operations=ops, now=now)
     print(f"{t.target_id} is AUTHORIZED until {_fmt(t.expires_at)}.")
@@ -173,16 +202,36 @@ def cmd_target_authorize(args, store: TargetStore) -> int:
 def cmd_target_revoke(args, store: TargetStore) -> int:
     t = store.get(args.target_id)
     summary = f"About to REVOKE {t.target_id}: {t.name} (serial {t.adb_serial}). This is final."
-    if not _confirm(args, t.target_id, summary):
+    if not _confirm(args, store, t.target_id, "TARGET_REVOKED", summary):
         return EXIT_ERROR
     t = store.revoke(t.target_id, reason=args.reason)
     print(f"{t.target_id} is REVOKED.")
     return 0
 
 
+def cmd_target_scope(args, store: TargetStore) -> int:
+    if args.operations is None and args.statement is None:
+        raise TargetError("nothing to change: pass --operations and/or --statement")
+    t = store.get(args.target_id)
+    old = ", ".join(sorted(o.value for o in t.operations)) or "(none)"
+    new = old if args.operations is None else (
+        ", ".join(sorted(o.value for o in parse_operations(args.operations))) or "(none)")
+    summary = (f"About to CHANGE SCOPE of {t.target_id}: {t.name} ({t.status.value})\n"
+               f"  operations: {old} -> {new}")
+    if args.statement is not None:
+        summary += f"\n  statement:  {args.statement}"
+    if not _confirm(args, store, t.target_id, "TARGET_SCOPE_CHANGED", summary):
+        return EXIT_ERROR
+    t = store.set_scope(t.target_id, operations=args.operations,
+                        scope_statement=args.statement)
+    print(f"{t.target_id} scope updated. Status ({t.status.value}) and expiry are unchanged.")
+    return 0
+
+
 def cmd_target_check(args, store: TargetStore) -> int:
     ops = [args.operation] if args.operation else [op.value for op in Operation]
-    results = [authorize_operation(store, args.target_id, op) for op in ops]
+    device = _connected(store.get(args.target_id).adb_serial) if args.connected else None
+    results = [authorize_operation(store, args.target_id, op, device=device) for op in ops]
     if args.json:
         print(json.dumps([{"target": r.target_ref, "operation": r.operation,
                            "decision": r.decision.value, "reason": r.reason}
@@ -263,6 +312,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--operations", default="",
                    help=f"comma-separated operations in scope: {OPERATIONS}")
     p.add_argument("--notes", default="", help="free-text notes (do not put secrets here)")
+    p.add_argument("--model", default="", help="bind to this adb model (as in `device list`)")
+    p.add_argument("--product", default="", help="bind to this adb product")
+    p.add_argument("--from-adb", action="store_true",
+                   help="bind to the model/product adb reports for the connected device "
+                        "(reads `adb devices -l` only; still enrolls as PENDING)")
     p.set_defaults(target_func=cmd_target_add)
 
     p = tsub.add_parser("show", parents=[common, as_json], help="show one target")
@@ -287,12 +341,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", default="", help="why it was revoked (recorded in the audit log)")
     p.set_defaults(target_func=cmd_target_revoke)
 
+    p = tsub.add_parser("scope", parents=[common, confirm],
+                        help="change a target's operations/scope statement (asks to confirm)",
+                        description="Replace the operations in scope and/or the scope "
+                                    "statement. Authorization status and expiry are unchanged.")
+    p.add_argument("target_id", help="target ID, e.g. T001")
+    p.add_argument("--operations",
+                   help=f"new comma-separated operations ('' for none): {OPERATIONS}")
+    p.add_argument("--statement", help="new scope statement")
+    p.set_defaults(target_func=cmd_target_scope)
+
     p = tsub.add_parser("check", parents=[common, as_json],
                         help="run the authorization gate for a target",
                         description="Exit 0 if the operation (or, without --operation, any "
                                     "operation) is authorized, 3 if denied.")
     p.add_argument("target_id", help="target ID, e.g. T001")
     p.add_argument("--operation", help=f"one of: {OPERATIONS} (default: check all)")
+    p.add_argument("--connected", action="store_true",
+                   help="also verify the device adb sees under the target's serial matches "
+                        "its enrolled model/product")
     p.set_defaults(target_func=cmd_target_check)
 
     p = tsub.add_parser("audit", parents=[common, as_json], help="show the audit log")

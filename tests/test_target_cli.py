@@ -1,10 +1,11 @@
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from android_security_lab import cli, config
 from android_security_lab.authorization import Status, TargetStore
-from android_security_lab.device import parse_devices_output
+from android_security_lab.device import AdbNotFoundError, parse_devices_output
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def status(db, ref="T001"):
 @pytest.mark.parametrize("argv", [
     [], ["device"], ["device", "list"], ["target"], ["target", "list"], ["target", "add"],
     ["target", "show"], ["target", "authorize"], ["target", "revoke"], ["target", "check"],
-    ["target", "audit"],
+    ["target", "audit"], ["target", "scope"],
 ])
 def test_help_everywhere(argv, capsys):
     with pytest.raises(SystemExit) as exc:
@@ -158,3 +159,83 @@ def test_device_list_shows_enrollment_but_never_enrolls(monkeypatch, capsys):
     assert rows == {"ABC123456": "T001 (pending)", "NEWDEV": None}
     with TargetStore(config.targets_db()) as s:
         assert len(s.list_targets()) == 1  # NEWDEV was not enrolled
+
+
+def test_until_accepts_z_suffix(db):
+    add(db)
+    assert run(db, "authorize", "T001", "--until", "2099-01-01T00:00:00Z", "--yes") == 1  # >365d
+    until = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert run(db, "authorize", "T001", "--until", until, "--yes") == 0
+
+
+def test_cancelled_confirmations_are_audited(db, monkeypatch):
+    add(db)
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    assert run(db, "authorize", "T001", "--days", "7") == cli.EXIT_ERROR
+    run(db, "authorize", "T001", "--days", "7", "--yes")
+    assert run(db, "scope", "T001", "--operations", "apk_analysis") == cli.EXIT_ERROR
+    assert run(db, "revoke", "T001") == cli.EXIT_ERROR
+    with TargetStore(db) as s:
+        cancelled = [e["action"] for e in s.audit_entries() if e["result"] == "cancelled"]
+        assert s.get("T001").status is Status.AUTHORIZED
+        assert {o.value for o in s.get("T001").operations} == {"device_info"}
+    assert cancelled == ["TARGET_AUTHORIZED", "TARGET_SCOPE_CHANGED", "TARGET_REVOKED"]
+
+
+def test_scope_command(db, capsys):
+    add(db)
+    assert run(db, "scope", "T001") == cli.EXIT_ERROR
+    assert "nothing to change" in capsys.readouterr().err
+    assert run(db, "scope", "T001", "--operations", "apk_analysis,device_info",
+               "--statement", "APK review", "--yes") == 0
+    assert "device_info -> apk_analysis, device_info" in capsys.readouterr().out
+    with TargetStore(db) as s:
+        t = s.get("T001")
+    assert t.status is Status.PENDING and t.scope_statement == "APK review"
+
+
+TABLET = "List of devices attached\nABC123456  device product:gta7litewifi model:SM_T220\n"
+
+
+def test_add_from_adb_binds_identity(db, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "list_devices", lambda: parse_devices_output(TABLET))
+    assert run(db, "add", "--serial", "ABC123456", "--name", "Tablet", "--from-adb") == 0
+    with TargetStore(db) as s:
+        t = s.get("T001")
+    assert (t.status, t.device_model, t.device_product) == (
+        Status.PENDING, "SM_T220", "gta7litewifi")
+    assert run(db, "show", "T001") == 0
+    assert "model=SM_T220 product=gta7litewifi" in capsys.readouterr().out
+
+
+def test_add_from_adb_errors(db, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "list_devices", lambda: parse_devices_output(
+        "List of devices attached\nUNAUTH1  unauthorized transport_id:2\n"))
+    assert run(db, "add", "--serial", "MISSING", "--name", "x", "--from-adb") == 1
+    assert "not connected" in capsys.readouterr().err
+    assert run(db, "add", "--serial", "UNAUTH1", "--name", "x", "--from-adb") == 1
+    assert "no model/product" in capsys.readouterr().err
+    assert run(db, "add", "--serial", "UNAUTH1", "--name", "x", "--from-adb",
+               "--model", "M") == 1
+
+    def no_adb():
+        raise AdbNotFoundError("adb not found")
+    monkeypatch.setattr(cli, "list_devices", no_adb)
+    assert run(db, "add", "--serial", "S1", "--name", "x", "--from-adb") == 1
+    with TargetStore(db) as s:
+        assert s.list_targets() == []
+
+
+def test_check_connected(db, monkeypatch, capsys):
+    run(db, "add", "--serial", "ABC123456", "--name", "Tablet", "--operations", "device_info",
+        "--model", "SM_T220")
+    run(db, "authorize", "T001", "--days", "1", "--yes")
+    monkeypatch.setattr(cli, "list_devices", lambda: parse_devices_output(TABLET))
+    assert run(db, "check", "T001", "--operation", "device_info", "--connected") == 0
+    swapped = TABLET.replace("SM_T220", "Pixel_7")
+    monkeypatch.setattr(cli, "list_devices", lambda: parse_devices_output(swapped))
+    capsys.readouterr()
+    assert run(db, "check", "T001", "--operation", "device_info", "--connected") == 3
+    assert "does not match enrolled model" in capsys.readouterr().out
+    monkeypatch.setattr(cli, "list_devices", lambda: [])
+    assert run(db, "check", "T001", "--connected") == 1

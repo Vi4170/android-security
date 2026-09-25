@@ -28,6 +28,7 @@ All code lives under `src/android_security_lab/`. Each package has one job.
   also need explicit confirmation.
 - **Discovered device != authorized target.** `device list` only reports
   whether a serial is enrolled; it never creates or authorizes a target.
+- **Evidence stays local.** `data/` is git-ignored.
 
 ## Authorization model
 
@@ -46,6 +47,14 @@ pending | authorized | expired --revoke--> revoked (final; re-enroll as a new ta
 - All times are stored in UTC. Times without a timezone are rejected.
 - Only one enrollment per serial can be active at a time (a partial unique
   index). Revoked rows stay in the table as history.
+- `target scope` replaces a target's operations or scope statement without
+  changing its status or expiry, and asks for confirmation.
+- **Identity binding** (schema v2): a target can store the adb `model` and
+  `product` it was enrolled with. Modules that act on a connected device must
+  pass it as `authorize_operation(..., device=device)`. The gate then denies a
+  mismatched serial, model or product, and treats a missing property as a
+  mismatch. This protects against the wrong device being connected, not
+  against a device that deliberately reports false values.
 - `audit_log` is append-only: triggers reject UPDATE and DELETE. Values
-  supplied by the caller are escaped before they are logged.
-- **Evidence stays local.** `data/` is git-ignored.
+  supplied by the caller are escaped before they are logged. Cancelled
+  confirmations are logged with result `cancelled`.

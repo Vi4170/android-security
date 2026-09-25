@@ -299,3 +299,108 @@ def test_audit_escapes_hostile_refs(store):
     authorize_operation(store, "T1\x1b[31m", "device_info", NOW)
     entry = store.audit_entries()[-1]
     assert entry["target_ref"].isprintable() and "\x1b" not in entry["reason"]
+
+
+# -- device identity binding --------------------------------------------------
+
+def device(serial="ABC123456", **props):
+    line = " ".join(f"{k}:{v}" for k, v in props.items())
+    return parse_devices_output(f"List of devices attached\n{serial}  device {line}\n")[0]
+
+
+def bound(store):
+    t = store.add("ABC123456", "Tablet", operations=OPS, device_model="SM_T220",
+                  device_product="gta7litewifi", now=NOW)
+    return store.authorize(t.target_id, NOW + timedelta(days=1), now=NOW)
+
+
+def test_gate_accepts_matching_device(store):
+    t = bound(store)
+    assert (t.device_model, t.device_product) == ("SM_T220", "gta7litewifi")
+    d = device(model="SM_T220", product="gta7litewifi", transport_id="1")
+    assert authorize_operation(store, "T001", "device_info", NOW, device=d)
+
+
+@pytest.mark.parametrize("dev, reason", [
+    (device("OTHER1", model="SM_T220", product="gta7litewifi"), "serial"),
+    (device(model="Pixel_7", product="gta7litewifi"), "model"),
+    (device(model="SM_T220", product="panther"), "product"),
+    (device(), "model None"),  # e.g. USB debugging not yet authorized: no properties reported
+])
+def test_gate_denies_identity_mismatch(store, dev, reason):
+    bound(store)
+    r = authorize_operation(store, "T001", "device_info", NOW, device=dev)
+    assert not r and reason in r.reason
+    assert store.audit_entries()[-1]["action"] == "AUTHORIZATION_DENIED"
+
+
+def test_unbound_target_still_checks_serial(store):
+    authorized(store)
+    assert authorize_operation(store, "T001", "device_info", NOW, device=device(model="Any"))
+    assert not authorize_operation(store, "T001", "device_info", NOW, device=device("OTHER"))
+
+
+def test_identity_values_validated(store):
+    with pytest.raises(TargetError, match="spaces"):
+        store.add("S1", "x", device_model="SM T220", now=NOW)
+    with pytest.raises(TargetError):
+        store.add("S1", "x", device_product="p\x00", now=NOW)
+
+
+def test_migration_from_v1_keeps_data(db):
+    conn = sqlite3.connect(db)
+    conn.executescript(MIGRATIONS[0] + "PRAGMA user_version = 1;")
+    conn.execute("INSERT INTO targets (adb_serial, name, status, created_at, updated_at)"
+                 " VALUES ('OLD1', 'Old', 'pending', ?, ?)", (NOW.isoformat(),) * 2)
+    conn.commit()
+    conn.close()
+    with TargetStore(db) as s:
+        t = s.get("T001", NOW)
+        assert (t.adb_serial, t.device_model, t.device_product) == ("OLD1", "", "")
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
+
+
+# -- scope changes ------------------------------------------------------------
+
+def test_set_scope_keeps_status_and_expiry(store):
+    before = authorized(store)
+    t = store.set_scope("T001", operations="apk_analysis", scope_statement="APK review only",
+                        now=NOW)
+    assert t.operations == {Operation.APK_ANALYSIS} and t.scope_statement == "APK review only"
+    assert (t.status, t.expires_at) == (before.status, before.expires_at)
+    assert not authorize_operation(store, "T001", "device_info", NOW)
+    assert authorize_operation(store, "T001", "apk_analysis", NOW)
+    entry = [e for e in store.audit_entries() if e["action"] == "TARGET_SCOPE_CHANGED"][0]
+    assert entry["result"] == "ok" and "-> apk_analysis" in entry["reason"]
+
+
+def test_set_scope_to_nothing_denies_everything(store):
+    authorized(store)
+    store.set_scope("T001", operations="", now=NOW)
+    assert not any(authorize_operation(store, "T001", op, NOW) for op in Operation)
+
+
+def test_set_scope_statement_only(store):
+    enroll(store)
+    t = store.set_scope("T001", scope_statement="new", now=NOW)
+    assert t.scope_statement == "new"
+    assert t.operations == {Operation.DEVICE_INFO, Operation.PACKAGE_ENUMERATION}
+
+
+@pytest.mark.parametrize("kwargs, match", [
+    ({}, "nothing to change"),
+    ({"operations": "bogus"}, "unknown operation"),
+    ({"scope_statement": "bad\x1b"}, "non-printable"),
+])
+def test_set_scope_validation(store, kwargs, match):
+    enroll(store)
+    with pytest.raises(TargetError, match=match):
+        store.set_scope("T001", now=NOW, **kwargs)
+    assert store.audit_entries()[-1]["result"] == "failed"
+
+
+def test_set_scope_refused_when_revoked(store):
+    enroll(store)
+    store.revoke("T001", now=NOW)
+    with pytest.raises(TargetError, match="revoked"):
+        store.set_scope("T001", operations="device_info", now=NOW)

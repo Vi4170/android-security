@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 
+from ..device import Device
 from .store import Operation, Status, Target, TargetError, TargetStore, require_aware, utcnow
 
 DENY_REASONS = {
@@ -46,11 +47,25 @@ class AuthorizationResult:
         return f"{self.decision.value}\nreason: {self.reason}"
 
 
-def authorize_operation(store: TargetStore, target: str | Target, operation: str | Operation,
-                        now: datetime | None = None) -> AuthorizationResult:
-    """Allow only if the target exists, is authorized, unexpired, and the operation is in scope.
+def identity_mismatch(t: Target, device: Device) -> str | None:
+    """Why `device` is not the enrolled target, or None if it matches."""
+    if device.serial != t.adb_serial:
+        return f"connected device serial {device.serial!r} does not match target serial"
+    for key, expected in (("model", t.device_model), ("product", t.device_product)):
+        actual = device.properties.get(key)
+        if expected and actual != expected:  # a missing property is a mismatch too
+            return f"device {key} {actual!r} does not match enrolled {key} {expected!r}"
+    return None
 
-    A Target object is re-read from the store, never trusted as passed.
+
+def authorize_operation(store: TargetStore, target: str | Target, operation: str | Operation,
+                        now: datetime | None = None,
+                        device: Device | None = None) -> AuthorizationResult:
+    """Allow only if the target exists, is authorized, unexpired, the operation is in scope,
+    and (when `device` is given) the connected device is the enrolled one.
+
+    Modules that act on a connected device must pass it. A Target object is re-read from
+    the store, never trusted as passed.
     """
     now = require_aware(now or utcnow())
     ref = target.target_id if isinstance(target, Target) else str(target)
@@ -78,6 +93,8 @@ def authorize_operation(store: TargetStore, target: str | Target, operation: str
         return decide(Decision.DENIED, "authorization is not yet valid", t)
     if now >= t.expires_at:
         return decide(Decision.DENIED, DENY_REASONS[Status.EXPIRED], t)
+    if device is not None and (mismatch := identity_mismatch(t, device)):
+        return decide(Decision.DENIED, mismatch, t)
     if requested not in t.operations:
         return decide(Decision.DENIED, f"operation {op} is outside the target's scope", t)
     return decide(Decision.AUTHORIZED, "target is authorized and operation is within scope", t)
