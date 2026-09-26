@@ -286,6 +286,14 @@ class TargetStore:
              result, _safe(reason, 1000)),
         )
 
+    def has_audit(self, target_ref: str, action: str, reason_prefix: str) -> bool:
+        """Whether the audit log holds `action` for `target_ref` with a reason starting so."""
+        return self.conn.execute(
+            "SELECT 1 FROM audit_log WHERE target_ref = ? AND action = ?"
+            " AND substr(reason, 1, ?) = ? LIMIT 1",
+            (target_ref, action, len(reason_prefix), reason_prefix),
+        ).fetchone() is not None
+
     def audit_entries(self, target_ref: str | None = None, limit: int = 50) -> list[dict]:
         sql, args = "SELECT * FROM audit_log", []
         if target_ref:

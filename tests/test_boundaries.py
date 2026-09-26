@@ -28,3 +28,16 @@ def test_no_shell_execution_or_network_or_cloud():
         assert "shell=True" not in text, f
         assert not re.search(r"^\s*(import|from)\s+(socket|urllib|http|requests|boto3?|botocore)\b",
                              text, re.M), f
+
+
+def test_apk_contents_are_never_executed_loaded_or_extracted():
+    for f, text in sources().items():
+        assert not re.search(r"(?<![.\w])(exec|eval|compile|__import__)\(", text), f
+        assert not re.search(r"^\s*(import|from)\s+(importlib|ctypes|pickle|marshal|runpy)\b",
+                             text, re.M), f
+        assert not re.search(r"\.(extract|extractall)\(", text), f
+
+
+def test_adb_pull_only_in_the_session():
+    users = {f for f, text in sources().items() if re.search(r'"pull"', text)}
+    assert users == {"authorization/session.py"}

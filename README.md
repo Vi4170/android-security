@@ -8,8 +8,9 @@ explicitly authorized to test. There is no cloud component.
 
 It discovers devices through `adb devices -l`, keeps a local register of
 enrolled targets with their authorization, scope and an audit log, and
-collects read-only device information (build and identity properties) and a
-read-only package inventory from authorized targets as hashed evidence. There is no exploitation, credential
+collects read-only device information (build and identity properties), a
+read-only package inventory, and offline static analysis of one inventoried
+package's APK from authorized targets as hashed evidence. There is no exploitation, credential
 extraction, persistence, stealth, or arbitrary command execution. Any
 intrusive operation added later must require explicit user confirmation.
 
@@ -125,6 +126,80 @@ package names) go to the audit log. Exit codes: `0` means collected (check the
 denied. Limitations: only the current Android user is covered, only the base
 APK path is shown for split APKs, and `--show-versioncode` requires Android 9
 or later.
+
+### APK static analysis
+
+```sh
+python -m android_security_lab package list T001                 # inventory first
+python -m android_security_lab apk analyze T001 com.example.app
+python -m android_security_lab apk analyze T001 com.example.app --json --no-save
+```
+
+This needs `apk_analysis` in the target's scope. It is never granted
+automatically, and `package_enumeration` does not imply it. The device checks
+are the same as `device info`. **You name a package, never a path.** The APK
+path is taken from the target's newest package inventory, and it is used only
+if all of the following hold:
+
+- the inventory's hash verifies, and the append-only audit log recorded that
+  hash when the inventory was collected (so a hand-written file is refused);
+- it was collected from the same enrolled and observed device identity;
+- it is at most 24 hours old;
+- the package appears exactly once, with no conflicting record;
+- the path is a plain absolute `.apk` path under `/system/`, `/system_ext/`,
+  `/product/`, `/vendor/`, `/odm/`, `/oem/`, `/apex/` or `/data/app/`, with no
+  `.` or `..` segments. `/data/data`, `/data/user`, `/sdcard` and `/storage` are
+  never permitted.
+
+An older inventory is never used in place of a newer one that is invalid or
+stale. The only new device command is `adb -s <serial> pull <that path>
+<private work dir>/base.apk`. The pulled file must be a regular file of 1 byte
+to 512 MiB. It is hashed (SHA-256) and saved as
+`data/evidence/<target>/<utc-time>-apk-analysis.apk`. The device's file name is
+never used.
+
+The analysis is local and uses only the standard library. Only
+`AndroidManifest.xml` is decompressed, up to 4 MiB, into memory. Nothing is
+extracted to disk, and no code, native library or resource from the APK is
+loaded or run. The manifest is decoded by a bounds-checked parser for
+Android's binary XML format. The following are refused rather than guessed
+at: an APK that is not a readable ZIP, one with no manifest or more than one
+`AndroidManifest.xml`, a manifest that is malformed, a ZIP with more than
+100,000 entries, and a string table that decodes to too much data.
+
+The report covers:
+
+- the manifest package, version, and minimum, target and maximum SDK;
+- the requested permissions, as declared (none are labelled dangerous);
+- activities (including aliases), services, receivers and providers, each with
+  its exported state and why (`explicit`, or the platform default: whether it
+  has an intent-filter, or for providers the target SDK);
+- the `debuggable`, `allowBackup`, `fullBackupContent` and
+  `dataExtractionRules` values as declared on `<application>`. `null` means not
+  declared, so the platform default applies. A resource reference is shown as
+  `@0x...` because `resources.arsc` is not resolved.
+
+ZIP entries with unsafe names (for example `..`, absolute paths or control
+characters) are reported and never extracted. An attribute whose name claims
+a known Android attribute under a different resource ID is reported, not
+trusted. Nothing is labelled vulnerable.
+
+The status is one of the following:
+
+- `complete`;
+- `partial`: there are warnings, such as a versionCode that differs from the
+  inventory's;
+- `inconsistent`: the manifest names a different package;
+- `failed`: the APK is invalid. The evidence is still saved.
+
+The audit log gets `APK_ACQUIRED` (with the package, APK hash and size) and
+`APK_ANALYZED` (with the package and evidence hash), but never manifest
+contents. Exit codes: `0` means analysed, `1` means an error, a `failed` or
+`inconsistent` result, `2` means adb was not found, and `3` means denied
+(including a package that isn't in the inventory).
+
+Limitations: only the base APK is acquired (split APKs are not), APK
+signatures are not verified, and resource references are not resolved.
 
 ## Layout
 

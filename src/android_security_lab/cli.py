@@ -18,6 +18,7 @@ from .authorization import (
     utcnow,
 )
 from .acquisition.device_info import PROPERTIES, collect_device_info
+from .acquisition.apk import analyze_apk
 from .acquisition.packages import collect_packages
 from .authorization.session import (
     AuthorizationDenied,
@@ -178,6 +179,61 @@ def cmd_package_list(args: argparse.Namespace) -> int:
         detail = f" {problem['excerpt']}" if "excerpt" in problem else ""
         print(f"WARNING: {problem['source']} {where}: {problem['problem']}{detail}")
     return 0
+
+
+def _plain(value) -> str:
+    """APK-derived text for the terminal: escaped unless plainly printable."""
+    text = "-" if value is None else str(value)
+    return text if text.isprintable() and len(text) <= 200 else ascii(text)[:200]
+
+
+def cmd_apk_analyze(args: argparse.Namespace) -> int:
+    acquired = _acquire(args, Operation.APK_ANALYSIS,
+                        lambda session: analyze_apk(session, args.package, keep=not args.no_save))
+    if isinstance(acquired, int):
+        return acquired
+    evidence, saved = acquired
+    record = evidence.record
+    if not args.json:
+        apk, manifest = record["apk"], record["manifest"] or {}
+        rows = [
+            ("Target", f"{record['target_id']}  (status {record['status']})"),
+            ("Package", record["package"]),
+            ("Inventory", f"{record['inventory']['file']}  sha256={record['inventory']['sha256']}"),
+            ("Remote APK", apk["remote_path"]),
+            ("APK SHA-256", _plain(apk["sha256"])),
+            ("APK size", _plain(apk["size"])),
+            ("APK kept at", _plain(apk["local_path"] or "(not kept: --no-save or invalid)")),
+        ]
+        if record["manifest"]:
+            rows += [
+                ("Manifest package", _plain(manifest["package"])),
+                ("Version", f"{_plain(manifest['version_name'])} "
+                            f"(code {_plain(manifest['version_code'])})"),
+                ("SDK", f"min {_plain(manifest['min_sdk'])}, target {_plain(manifest['target_sdk'])}"),
+                ("Flags", ", ".join(f"{k}={_plain(v)}" for k, v in record["flags"].items())
+                 + "  (- = not declared)"),
+                ("Permissions", str(len(record["permissions"]))),
+            ]
+            rows += [(kind.capitalize(), f"{len(items)} ({sum(c['exported'] is True for c in items)}"
+                                         " exported)")
+                     for kind, items in record["components"].items()]
+        rows += [("Evidence SHA-256", evidence.sha256),
+                 ("Saved to", str(saved) if saved else "(not saved: --no-save)")]
+        for label, value in rows:
+            print(f"{label + ':':<20}{value}")
+        for name in record["permissions"] or []:
+            print(f"  permission  {_plain(name)}")
+        for items in (record["components"] or {}).values():
+            for c in items:
+                if c["exported"] is not False:
+                    print(f"  exported?   {c['element']:<14} {_plain(c['name'])}  "
+                          f"exported={_plain(c['exported'])} ({c['exported_basis']})")
+        for warning in record["warnings"]:
+            print(f"WARNING: {_plain(warning)}")
+        for error in record["errors"]:
+            print(f"ERROR: {_plain(error)}")
+    return EXIT_ERROR if record["status"] in ("failed", "inconsistent") else 0
 
 
 # -- target commands -------------------------------------------------------------
@@ -418,6 +474,30 @@ def build_parser() -> argparse.ArgumentParser:
     plist.add_argument("--json", action="store_true", help="machine-readable output")
     plist.add_argument("--no-save", action="store_true", help="do not write an evidence file")
     plist.set_defaults(func=cmd_package_list)
+
+    apk = sub.add_parser("apk", help="read-only APK static analysis")
+    apk_sub = apk.add_subparsers(dest="apk_command", required=True)
+    aanalyze = apk_sub.add_parser(
+        "analyze", help="acquire one inventoried package's APK and analyse it offline",
+        description="Pull the APK of PACKAGE from the connected device of an authorized "
+                    "target and analyse its AndroidManifest.xml locally (identity, version, "
+                    "SDK levels, permissions, components and their exported state, "
+                    "debuggable/backup flags). The target must be authorized for "
+                    "apk_analysis and match the connected device, and PACKAGE must be in the "
+                    "target's newest package inventory (from `package list`, at most 24 "
+                    "hours old); the APK path comes from that inventory, never from you. "
+                    "Only `adb pull` of that one base APK is run; nothing on the device is "
+                    "changed and nothing from the APK is executed. The APK and a hashed "
+                    "(SHA-256) record are saved under data/evidence/. Exit codes: 0 analysed, "
+                    "1 error, failed analysis or manifest/package mismatch, 2 adb not found, "
+                    "3 denied.")
+    aanalyze.add_argument("target_id", help="target ID, e.g. T001")
+    aanalyze.add_argument("package", help="package name as listed by `package list`")
+    aanalyze.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    aanalyze.add_argument("--json", action="store_true", help="machine-readable output")
+    aanalyze.add_argument("--no-save", action="store_true",
+                          help="keep neither the APK nor an evidence file")
+    aanalyze.set_defaults(func=cmd_apk_analyze, serial=None)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", help=f"target database (default: {config.targets_db()})")

@@ -3,6 +3,7 @@
     session = open_device_session(store, "T001", Operation.DEVICE_INFO)   # or raises
     session.getprop("ro.build.fingerprint")
     # or, for Operation.PACKAGE_ENUMERATION: session.list_packages("system")
+    # or, for Operation.APK_ANALYSIS: with session.pull_apk("com.example.app") as apk: ...
 
 open_device_session() finds the connected device under the target's serial and runs the
 authorization gate with require_device=True: the target must be authorized, unexpired,
@@ -16,17 +17,23 @@ being connected; it does not stop a device that deliberately reports false value
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
+from .. import config
 from ..device import Device, find_adb, list_devices
 from ..device.adb import run_adb
 from .gate import AuthorizationResult, Decision, authorize_operation, record_decision
+from .inventory import InventoryError, apk_path_problem, find_package
 from .store import Operation, Status, Target, TargetError, TargetStore, require_aware, utcnow
 
 SESSION_TTL = timedelta(minutes=2)
+APK_PULL_TIMEOUT = 300.0  # seconds; a large APK over USB 2
 
 # `adb shell` joins its arguments into a shell command line on the device, so only these
 # constants may ever follow `getprop`. Nothing user-supplied reaches the device shell.
@@ -70,6 +77,25 @@ class SessionExpired(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class AcquiredApk:
+    """An APK pulled by DeviceSession.pull_apk(); `local` is untrusted until validated."""
+
+    package: str
+    inventory_record: dict
+    inventory: dict  # provenance: evidence file, sha256, collected_at
+    remote_path: str
+    local: Path
+    workdir: Path
+    acquired_at: datetime
+
+    def __enter__(self) -> AcquiredApk:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+
 class DeviceSession:
     def __init__(self, token: object, *, store: TargetStore, target: Target, device: Device,
                  operation: Operation, adb: Path, clock: Callable[[], datetime],
@@ -107,6 +133,38 @@ class DeviceSession:
         if not isinstance(which, str) or which not in PM_LISTS:
             raise UnsupportedOperation(f"package listing {which!r} is not on the allowlist")
         return self._run(*PM_LISTS[which])
+
+    def pull_apk(self, package: str) -> AcquiredApk:
+        """Pull the APK of an inventoried `package` (apk_analysis only) into a fresh private
+        work directory. There is no path parameter: the remote path is the one the trusted
+        package inventory records (see authorization.inventory), and must pass
+        apk_path_problem(). Use as `with session.pull_apk(name) as apk:`; the work
+        directory is removed on exit. A denial is audited and raised as AuthorizationDenied.
+        """
+        if self.operation is not Operation.APK_ANALYSIS:
+            raise UnsupportedOperation(f"pull is not permitted for {self.operation.value}")
+        now = self.now()
+        try:
+            entry, provenance = find_package(self.store, self.target, self.device, package, now)
+        except InventoryError as exc:
+            raise _deny(self.store, now, self.target.target_id, self.operation, str(exc),
+                        self.target) from None
+        remote = entry["apk_path"]
+        if problem := apk_path_problem(remote):  # find_package checked; never rely on one check
+            raise _deny(self.store, now, self.target.target_id, self.operation, problem,
+                        self.target)
+        work = config.data_dir() / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        workdir = Path(tempfile.mkdtemp(prefix="apk-", dir=work))  # new, private (0700)
+        local = workdir / "base.apk"
+        self.commands.append(["adb", "-s", self.device.serial, "pull", remote, "<work>/base.apk"])
+        try:
+            run_adb(self.adb, ["-s", self.device.serial, "pull", remote, str(local)],
+                    max(self.timeout, APK_PULL_TIMEOUT))
+        except BaseException:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
+        return AcquiredApk(package, entry, provenance, remote, local, workdir, now)
 
     def _run(self, *command: str) -> str:
         """`adb -s <session serial> shell <command>`, only for an exact allowlisted command."""

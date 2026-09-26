@@ -7,9 +7,9 @@ All code lives under `src/android_security_lab/`. Each package has one job.
 | `device`        | Locate adb, discover devices, parse adb output                | implemented |
 | `authorization` | Target enrollment, authorization state, scope, gate, audit    | implemented |
 | `config`        | Paths and defaults (data directory)                           | implemented |
-| `acquisition`   | Read-only collection: device info, package inventory          | partial     |
+| `acquisition`   | Read-only collection: device info, package inventory, APKs    | partial     |
 | `evidence`      | Evidence records: canonical JSON, SHA-256, local JSON files   | partial     |
-| `analysis`      | Static/dynamic analysis modules                               | placeholder |
+| `analysis`      | Offline static analysis (APK manifest)                        | partial     |
 | `reporting`     | Structured assessment reports                                 | placeholder |
 | `cli.py`        | argparse front end (`python -m android_security_lab ...`)     | implemented |
 
@@ -30,7 +30,10 @@ All code lives under `src/android_security_lab/`. Each package has one job.
   `require_device=True`, so the module cannot leave the device out. The
   session exposes only allowlisted commands: `getprop <key>` for the keys in
   `ALLOWED_GETPROPS` (for `device_info` only), and the two fixed `pm list
-  packages` listings in `PM_LISTS` (for `package_enumeration` only). Its
+  packages` listings in `PM_LISTS` (for `package_enumeration` only), and
+  `pull_apk(package)` (for `apk_analysis` only), which takes a package name
+  rather than a path and pulls only the APK path recorded for it in a trusted
+  inventory (`authorization/inventory.py`). Its
   internal runner also refuses any command line that is not in that frozen
   allowlist. It expires after 2
   minutes, and never outlives the authorization. A new kind of device command
@@ -100,6 +103,27 @@ and identity fields, a summary of counts, one record per package (name,
 conflicts, and no system packages being reported), and the adb commands that
 were run. Later stages should read package data from this evidence rather than
 calling adb.
+
+An APK analysis (`kind: apk-analysis`) records the target, package, time,
+status and identity, the inventory it relied on (file, hash, time and the
+package record), the remote path, local path, SHA-256 and size of the APK,
+the ZIP facts, and the manifest, permissions, components, flags, warnings,
+errors and commands. The pulled APK is kept next to it, with the same
+timestamp and exclusive create.
+
+**Package in inventory != arbitrary file path.** `authorization/inventory.py`
+trusts only the newest `packages` evidence for the target, and only if its
+hash verifies, the audit log recorded that hash, its identity matches, and it
+is at most 24 hours old. `apk_path_problem()` then limits the path to `.apk`
+files under the system and app install directories. The session checks the
+path again before running `adb pull`, which uses adb's file-transfer protocol
+rather than the device shell.
+
+**APK analysis != APK execution.** `analysis/manifest.py` reads one bounded
+ZIP member into memory and decodes it with a bounds-checked AXML parser.
+`tests/test_boundaries.py` fails if any module extracts archives,
+dynamically imports or evaluates code, or runs `adb pull` outside
+`authorization/session.py`.
 
 Device output is untrusted: values that are multi-line, contain control
 characters, or are longer than 256 characters are recorded as `malformed`

@@ -21,6 +21,13 @@ def canonical_json(record: dict) -> bytes:
                       allow_nan=False).encode("ascii")
 
 
+def path_for(target_id: str, collected_at: datetime, kind: str, suffix: str,
+             root: Path | None = None) -> Path:
+    """<data>/evidence/<target>/<utc-time>-<kind><suffix>"""
+    stamp = collected_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return (root or config.data_dir() / "evidence") / target_id / f"{stamp}-{kind}{suffix}"
+
+
 @dataclass(frozen=True)
 class Evidence:
     kind: str
@@ -37,10 +44,8 @@ class Evidence:
 
     def save(self, collected_at: datetime, root: Path | None = None) -> Path:
         """Write to <data>/evidence/<target>/<utc-time>-<kind>.json; never overwrites."""
-        directory = (root or config.data_dir() / "evidence") / self.target_id
-        directory.mkdir(parents=True, exist_ok=True)
-        stamp = collected_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        path = directory / f"{stamp}-{self.kind}.json"
+        path = path_for(self.target_id, collected_at, self.kind, ".json", root)
+        path.parent.mkdir(parents=True, exist_ok=True)
         body = json.dumps({"sha256": self.sha256, "record": self.record}, indent=2,
                           sort_keys=True, ensure_ascii=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
