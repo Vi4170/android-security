@@ -18,6 +18,7 @@ from .authorization import (
     utcnow,
 )
 from .acquisition.device_info import PROPERTIES, collect_device_info
+from .acquisition.packages import collect_packages
 from .authorization.session import (
     AuthorizationDenied,
     SessionExpired,
@@ -88,14 +89,16 @@ def cmd_device_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_device_info(args: argparse.Namespace) -> int:
+def _acquire(args: argparse.Namespace, operation: Operation, collect):
+    """Open a DeviceSession for args.target_id/--serial, run collect(session) and save the
+    evidence unless --no-save. Returns (evidence, saved path or None), or an exit code."""
     try:
         with TargetStore(args.db or config.targets_db()) as store:
             if args.serial:
-                session = open_device_session_for_serial(store, args.serial, Operation.DEVICE_INFO)
+                session = open_device_session_for_serial(store, args.serial, operation)
             else:
-                session = open_device_session(store, args.target_id, Operation.DEVICE_INFO)
-            evidence = collect_device_info(session)
+                session = open_device_session(store, args.target_id, operation)
+            evidence = collect(session)
     except AuthorizationDenied as exc:
         print(f"DENIED\nreason: {exc.result.reason}", file=sys.stderr)
         if "not connected" in exc.result.reason:
@@ -108,14 +111,21 @@ def cmd_device_info(args: argparse.Namespace) -> int:
     except (AdbError, TargetError, SessionExpired) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-
-    record = evidence.record
     saved = None if args.no_save else evidence.save(
-        datetime.fromisoformat(record["collected_at"]))
+        datetime.fromisoformat(evidence.record["collected_at"]))
     if args.json:
         print(json.dumps({"sha256": evidence.sha256, "saved": str(saved) if saved else None,
-                          "record": record}, indent=2))
-    else:
+                          "record": evidence.record}, indent=2))
+    return evidence, saved
+
+
+def cmd_device_info(args: argparse.Namespace) -> int:
+    acquired = _acquire(args, Operation.DEVICE_INFO, collect_device_info)
+    if isinstance(acquired, int):
+        return acquired
+    evidence, saved = acquired
+    record = evidence.record
+    if not args.json:
         observed = record["identity"]["observed"]
         rows = [
             ("Target", f"{record['target_id']}  (status {record['status']})"),
@@ -134,6 +144,40 @@ def cmd_device_info(args: argparse.Namespace) -> int:
         for warning in record["warnings"]:
             print(f"WARNING: {warning}")
     return EXIT_ERROR if record["status"] == "inconsistent" else 0
+
+
+def cmd_package_list(args: argparse.Namespace) -> int:
+    acquired = _acquire(args, Operation.PACKAGE_ENUMERATION, collect_packages)
+    if isinstance(acquired, int):
+        return acquired
+    evidence, saved = acquired
+    if args.json:
+        return 0
+    record, summary = evidence.record, evidence.record["summary"]
+    print(f"{'PACKAGE':<50} {'TYPE':<12} {'VERSION':<12} APK PATH")
+    for p in record["packages"]:
+        version = "-" if p["version_code"] is None else str(p["version_code"])
+        print(f"{p['name']:<50} {p['type']:<12} {version:<12} {p['apk_path']}")
+    print()
+    rows = [
+        ("Target", f"{record['target_id']}  (status {record['status']})"),
+        ("Serial", record["identity"]["observed"]["serial"]),
+        ("Identity", "serial, model and product match the enrolled target"),
+        ("", "(as reported by adb; this is not proof against spoofing)"),
+        ("Packages", f"{summary['total']} ({summary['system']} system, "
+                     f"{summary['third_party']} third-party)"),
+        ("Problems", str(summary["problems"])),
+        ("Collected at", record["collected_at"]),
+        ("SHA-256", evidence.sha256),
+        ("Saved to", str(saved) if saved else "(not saved: --no-save)"),
+    ]
+    for label, value in rows:
+        print(f"{label + ':' if label else '':<20}{value}")
+    for problem in record["problems"]:  # device text only appears ascii()-escaped
+        where = problem.get("package") or (f"line {problem['line']}" if "line" in problem else "")
+        detail = f" {problem['excerpt']}" if "excerpt" in problem else ""
+        print(f"WARNING: {problem['source']} {where}: {problem['problem']}{detail}")
+    return 0
 
 
 # -- target commands -------------------------------------------------------------
@@ -354,6 +398,26 @@ def build_parser() -> argparse.ArgumentParser:
     dinfo.add_argument("--json", action="store_true", help="machine-readable output")
     dinfo.add_argument("--no-save", action="store_true", help="do not write an evidence file")
     dinfo.set_defaults(func=cmd_device_info)
+
+    package = sub.add_parser("package", help="read-only package inventory")
+    package_sub = package.add_subparsers(dest="package_command", required=True)
+    plist = package_sub.add_parser(
+        "list", help="enumerate installed packages on an authorized target",
+        description="List installed packages (name, system/third-party, APK path, version "
+                    "code) on the connected device of an authorized target, using only the "
+                    "fixed commands `pm list packages -f --show-versioncode -s` and `... -3`. "
+                    "The target must be authorized for package_enumeration, unexpired, and "
+                    "bound to a model/product that the connected device matches; otherwise "
+                    "nothing is collected. Nothing on the device is changed. The inventory is "
+                    "hashed (SHA-256) and saved under data/evidence/. Exit codes: 0 collected "
+                    "(check WARNING lines for problems), 1 error, 2 adb not found, 3 denied.")
+    which = plist.add_mutually_exclusive_group(required=True)
+    which.add_argument("target_id", nargs="?", help="target ID, e.g. T001")
+    which.add_argument("--serial", help="start from a connected device's serial instead")
+    plist.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    plist.add_argument("--json", action="store_true", help="machine-readable output")
+    plist.add_argument("--no-save", action="store_true", help="do not write an evidence file")
+    plist.set_defaults(func=cmd_package_list)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", help=f"target database (default: {config.targets_db()})")

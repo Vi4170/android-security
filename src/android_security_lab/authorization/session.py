@@ -2,6 +2,7 @@
 
     session = open_device_session(store, "T001", Operation.DEVICE_INFO)   # or raises
     session.getprop("ro.build.fingerprint")
+    # or, for Operation.PACKAGE_ENUMERATION: session.list_packages("system")
 
 open_device_session() finds the connected device under the target's serial and runs the
 authorization gate with require_device=True: the target must be authorized, unexpired,
@@ -18,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 
 from ..device import Device, find_adb, list_devices
 from ..device.adb import run_adb
@@ -39,6 +41,17 @@ ALLOWED_GETPROPS = frozenset({
     "ro.build.fingerprint",
     "ro.build.version.security_patch",
 })
+
+# The only package-manager commands a session can run (package_enumeration only), as fixed
+# argument lists: -f adds the APK path, --show-versioncode the version code, and -s / -3
+# select system / non-system packages, so the package type comes from pm, not a guess.
+PM_LISTS = MappingProxyType({
+    "system": ("pm", "list", "packages", "-f", "--show-versioncode", "-s"),
+    "third_party": ("pm", "list", "packages", "-f", "--show-versioncode", "-3"),
+})
+
+# Every exact `adb shell` command line a session can ever run, frozen at import.
+_ALLOWED_COMMANDS = frozenset({("getprop", p) for p in ALLOWED_GETPROPS} | set(PM_LISTS.values()))
 
 _TOKEN = object()
 
@@ -85,8 +98,22 @@ class DeviceSession:
             raise UnsupportedOperation(f"getprop is not permitted for {self.operation.value}")
         if prop not in ALLOWED_GETPROPS:
             raise UnsupportedOperation(f"property {prop!r} is not on the allowlist")
+        return self._run("getprop", prop)
+
+    def list_packages(self, which: str) -> str:
+        """Raw output of the fixed PM_LISTS[which] listing (package_enumeration only)."""
+        if self.operation is not Operation.PACKAGE_ENUMERATION:
+            raise UnsupportedOperation(f"pm is not permitted for {self.operation.value}")
+        if not isinstance(which, str) or which not in PM_LISTS:
+            raise UnsupportedOperation(f"package listing {which!r} is not on the allowlist")
+        return self._run(*PM_LISTS[which])
+
+    def _run(self, *command: str) -> str:
+        """`adb -s <session serial> shell <command>`, only for an exact allowlisted command."""
+        if command not in _ALLOWED_COMMANDS:
+            raise UnsupportedOperation(f"command {command!r} is not on the allowlist")
         self.now()
-        args = ["-s", self.device.serial, "shell", "getprop", prop]
+        args = ["-s", self.device.serial, "shell", *command]
         self.commands.append(["adb", *args])
         return run_adb(self.adb, args, self.timeout)
 

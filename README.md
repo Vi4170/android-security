@@ -8,8 +8,8 @@ explicitly authorized to test. There is no cloud component.
 
 It discovers devices through `adb devices -l`, keeps a local register of
 enrolled targets with their authorization, scope and an audit log, and
-collects read-only device information (build and identity properties) from
-authorized targets as hashed evidence. There is no exploitation, credential
+collects read-only device information (build and identity properties) and a
+read-only package inventory from authorized targets as hashed evidence. There is no exploitation, credential
 extraction, persistence, stealth, or arbitrary command execution. Any
 intrusive operation added later must require explicit user confirmation.
 
@@ -95,6 +95,36 @@ along with the SHA-256 of its canonical JSON. The hash is also written to the
 audit log. Exit codes: `0` means collected, `1` means an error, or that
 getprop disagreed with the identity adb reported (the evidence is still
 saved), `2` means adb was not found, and `3` means denied (nothing collected).
+
+### Package inventory
+
+```sh
+python -m android_security_lab package list T001            # or: package list --serial ABC123456
+python -m android_security_lab package list T001 --json --no-save
+```
+
+This needs `package_enumeration` in the target's scope (a target authorized
+only for `device_info` is denied), plus the same device checks as `device
+info`. It runs only `adb devices -l` and two fixed, read-only listings:
+
+    adb -s <serial> shell pm list packages -f --show-versioncode -s   # system
+    adb -s <serial> shell pm list packages -f --show-versioncode -3   # third_party
+
+Each package is recorded with its name, its type (`system` or `third_party`,
+meaning whichever listing reported it; third-party means not flagged as system
+and is usually user-installed), its APK path, and its version code (`null` if pm
+does not report one). Output lines that are malformed, too long or contain
+control characters, and duplicate or conflicting records, are listed under
+`problems` with an escaped excerpt. They are never dropped silently, and they
+make the status `partial`. Nothing on the device is changed.
+
+Each inventory is saved to `data/evidence/<target>/<utc-time>-packages.json`
+along with the SHA-256 of its canonical JSON, and the hash and counts (not
+package names) go to the audit log. Exit codes: `0` means collected (check the
+`WARNING` lines), `1` means an error, `2` means adb was not found, and `3` means
+denied. Limitations: only the current Android user is covered, only the base
+APK path is shown for split APKs, and `--show-versioncode` requires Android 9
+or later.
 
 ## Layout
 

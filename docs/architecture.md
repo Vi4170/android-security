@@ -7,7 +7,7 @@ All code lives under `src/android_security_lab/`. Each package has one job.
 | `device`        | Locate adb, discover devices, parse adb output                | implemented |
 | `authorization` | Target enrollment, authorization state, scope, gate, audit    | implemented |
 | `config`        | Paths and defaults (data directory)                           | implemented |
-| `acquisition`   | Read-only collection from authorized devices (device info)    | partial     |
+| `acquisition`   | Read-only collection: device info, package inventory          | partial     |
 | `evidence`      | Evidence records: canonical JSON, SHA-256, local JSON files   | partial     |
 | `analysis`      | Static/dynamic analysis modules                               | placeholder |
 | `reporting`     | Structured assessment reports                                 | placeholder |
@@ -28,8 +28,11 @@ All code lives under `src/android_security_lab/`. Each package has one job.
   A session cannot be created any other way. `open_device_session()` looks up
   the device connected under the target's serial and runs the gate with
   `require_device=True`, so the module cannot leave the device out. The
-  session exposes only allowlisted commands (currently `getprop <key>` for the
-  keys in `ALLOWED_GETPROPS`, and only for `device_info`), expires after 2
+  session exposes only allowlisted commands: `getprop <key>` for the keys in
+  `ALLOWED_GETPROPS` (for `device_info` only), and the two fixed `pm list
+  packages` listings in `PM_LISTS` (for `package_enumeration` only). Its
+  internal runner also refuses any command line that is not in that frozen
+  allowlist. It expires after 2
   minutes, and never outlives the authorization. A new kind of device command
   means adding a reviewed method to `DeviceSession`. Intrusive steps will also
   need explicit confirmation.
@@ -89,6 +92,14 @@ file is never overwritten. A device-info record contains:
 - the raw properties, each keyed by its getprop name;
 - any problems (missing or malformed values) and warnings;
 - the exact adb argument lists that were run.
+
+A package inventory (`kind: packages`) contains the same target, time, status
+and identity fields, a summary of counts, one record per package (name,
+`system`/`third_party`, APK path, version code or null) sorted by name, the
+`problems` found (malformed lines with escaped excerpts, duplicates,
+conflicts, and no system packages being reported), and the adb commands that
+were run. Later stages should read package data from this evidence rather than
+calling adb.
 
 Device output is untrusted: values that are multi-line, contain control
 characters, or are longer than 256 characters are recorded as `malformed`

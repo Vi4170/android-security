@@ -28,7 +28,7 @@ def status(db, ref="T001"):
 
 
 @pytest.mark.parametrize("argv", [
-    [], ["device"], ["device", "list"], ["device", "info"], ["target"], ["target", "list"], ["target", "add"],
+    [], ["device"], ["device", "list"], ["device", "info"], ["package"], ["package", "list"], ["target"], ["target", "list"], ["target", "add"],
     ["target", "show"], ["target", "authorize"], ["target", "revoke"], ["target", "check"],
     ["target", "audit"], ["target", "scope"],
 ])

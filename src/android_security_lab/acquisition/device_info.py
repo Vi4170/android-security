@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import timezone
 
 from .. import __version__
+from . import identity
 from ..authorization import Operation
 from ..authorization.session import DeviceSession, UnsupportedOperation
 from ..device import AdbError
@@ -83,14 +84,7 @@ def collect_device_info(session: DeviceSession) -> Evidence:
         "target_id": target.target_id,
         "collected_at": collected_at.astimezone(timezone.utc).isoformat("T", "microseconds"),
         "status": status,
-        "identity": {
-            "matched_on": ["serial", "model", "product"],
-            "source": "adb devices -l (reported by the device; not proof against spoofing)",
-            "enrolled": {"serial": target.adb_serial, "model": target.device_model,
-                         "product": target.device_product},
-            "observed": {"serial": device.serial, "state": device.raw_state,
-                         "model": adb_model, "product": adb_product},
-        },
+        "identity": identity(session),
         "properties": {key: values[field] for field, key in PROPERTIES.items()},
         "problems": problems,
         "warnings": warnings,
