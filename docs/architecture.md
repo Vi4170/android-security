@@ -146,12 +146,24 @@ status, root element, element count, warnings and errors).
 **Static rule != data access.** `analysis/backup_rules.py` is pure. It
 receives the tree the manifest-analysis module already parsed, recognizes
 `<full-backup-content>` and `<data-extraction-rules>` by root element only,
-and reports each rule as declared (`declared`, `not declared`, or `unknown`
+and reports each rule as declared (`declared`, `not_declared`, or `unknown`
 for an unresolved reference). Its lists are capped: 1,000 rules, 100
 unsupported elements, 16 sections. It never fills in defaults, infers
 behavior or issues a verdict. Evidence schema 4 adds `purpose` and
 `configuration` to each XML file result, and `referenced_by` to each XML
 resource.
+
+**Configuration != connection, and != a verdict.**
+`analysis/network_security.py` is pure, like `backup_rules.py`. It receives
+the parsed tree, plus a resolver backed by the resource table for `@0x...`
+certificate sources. It recognizes `<network-security-config>` by its root
+element, walks nested `domain-config` elements with an explicit stack, and
+reports declarations with `declared`, `not_declared` or `unknown`.
+Inheritance is recorded as `inherits_from`, and never merged into the
+declared values. It stores no pin values, loads no certificates, and makes
+no connections. The binary XML parser now keeps element text, capped at
+MAX_TEXT per document. Evidence schema 5 adds this configuration and uses
+the `not_declared` spelling everywhere.
 
 **APK analysis != APK execution.** `analysis/manifest.py` reads one bounded
 ZIP member into memory and decodes it with a bounds-checked AXML parser.

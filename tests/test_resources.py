@@ -389,7 +389,7 @@ def test_evidence(store, fake):
     fake.apk = ref_apk()
     a = analyze_apk(apk_session(store), PKG, keep=False)
     r = a.record
-    assert r["schema"] == 4 and r["status"] == "complete"
+    assert r["schema"] == 5 and r["status"] == "complete"
     assert r["resources"]["references"]["@0x7f020001"]["status"] == "resolved"
     assert r["resources"]["references"]["@0x7f050000"]["status"] == "unresolved"
     b = analyze_apk(apk_session(store), PKG, keep=False)

@@ -138,7 +138,8 @@ def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True) -> E
 
     record = {
         "kind": KIND,
-        "schema": 4,  # 2: "resources"; 3: "xml_resources"; 4: backup/data-extraction rules
+        "schema": 5,  # 2: "resources"; 3: "xml_resources"; 4: backup/data-extraction
+        # rules; 5: network security config, "not_declared" spelling
         "target_id": target.target_id,
         "package": package,
         "collected_at": at.astimezone(timezone.utc).isoformat("T", "microseconds"),

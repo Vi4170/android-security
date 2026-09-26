@@ -21,6 +21,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import network_security
 from .backup_rules import interpret, purpose
 from .resources import MAX_TABLE, ApkError, resolve_references, string_pool
 
@@ -29,6 +30,7 @@ MAX_ENTRIES = 100_000
 MAX_ELEMENTS = 50_000
 MAX_DEPTH = 64
 MAX_ATTRIBUTES = 1024  # per element
+MAX_TEXT = 64 * 1024  # characters of element text kept per document
 MAX_XML = 1024 * 1024  # bytes per referenced XML resource file
 MAX_XML_TOTAL = 8 * 1024 * 1024  # bytes read across all referenced XML resource files
 MAX_XML_RESOURCES = 32  # referenced XML resources examined per APK
@@ -39,6 +41,7 @@ TABLE = "resources.arsc"
 
 RES_STRING_POOL, RES_XML, RES_XML_START_ELEMENT, RES_XML_END_ELEMENT, RES_XML_RESOURCE_MAP = (
     0x0001, 0x0003, 0x0102, 0x0103, 0x0180)
+RES_XML_CDATA = 0x0104
 NO_INDEX = 0xFFFFFFFF
 TYPE_NULL, TYPE_REFERENCE, TYPE_STRING = 0x00, 0x01, 0x03
 TYPE_INT_DEC, TYPE_INT_HEX, TYPE_INT_BOOLEAN = 0x10, 0x11, 0x12
@@ -54,7 +57,8 @@ ATTR_IDS = {
 KNOWN_NAMES = frozenset(ATTR_IDS.values())
 COMPONENTS = {"activity": "activities", "activity-alias": "activities", "service": "services",
               "receiver": "receivers", "provider": "providers"}
-FLAGS = ("debuggable", "allowBackup", "fullBackupContent", "dataExtractionRules")
+FLAGS = ("debuggable", "allowBackup", "fullBackupContent", "dataExtractionRules",
+         "networkSecurityConfig")
 
 
 @dataclass
@@ -62,6 +66,7 @@ class Element:
     tag: str
     attrs: dict = field(default_factory=dict)
     children: list = field(default_factory=list)
+    text: str = ""  # character data directly inside the element (bounded by MAX_TEXT)
 
     def all(self, tag: str) -> list[Element]:
         return [c for c in self.children if c.tag == tag]
@@ -186,6 +191,7 @@ def _parse_axml(buf: bytes, warnings: list[str], label: str) -> Element:
     stack: list[Element] = []
     root = None
     elements = 0
+    text_left = MAX_TEXT
 
     def s(i: int) -> str | None:
         if i == NO_INDEX:
@@ -239,7 +245,15 @@ def _parse_axml(buf: bytes, warnings: list[str], label: str) -> Element:
             if not stack or stack[-1].tag != (s(name) or ""):
                 raise ApkError("unbalanced end element")
             stack.pop()
-        off = end  # namespaces, CDATA and unknown chunks are skipped
+        elif ctype == RES_XML_CDATA and stack:  # text inside the current element
+            if off + header + 4 > end:
+                raise ApkError("text chunk runs past its end")
+            text = s(struct.unpack_from("<I", buf, off + header)[0]) or ""
+            text_left -= len(text)
+            if text_left < 0:
+                raise ApkError(f"element text exceeds {MAX_TEXT} characters")
+            stack[-1].text += text
+        off = end  # namespaces and unknown chunks are skipped
     if root is None or stack:
         raise ApkError("no complete root element")
     return root
@@ -348,6 +362,10 @@ def analyze_manifest(root: Element, warnings: list[str]) -> dict:
 
 # -- referenced XML resources -----------------------------------------------------
 
+def _unresolved(ref: str) -> dict:
+    return {"id": ref, "status": "unresolved", "reason": "no resource table"}
+
+
 def _xml_format(data: bytes) -> str:
     if data[:2] == b"\x03\x00":
         return "binary-xml"
@@ -365,8 +383,15 @@ def _count(root: Element) -> int:
     return count
 
 
+def _interpret(root: Element, resolve) -> tuple[str, dict | None]:
+    """(purpose, declared configuration) by root element; ("unknown", None) otherwise."""
+    if root.tag == network_security.ROOT:
+        return network_security.PURPOSE, network_security.interpret(root, resolve)
+    return purpose(root), interpret(root)
+
+
 def examine_xml_file(zf: zipfile.ZipFile, infos: list, member: str,
-                     budget: int) -> tuple[dict, int]:
+                     budget: int, resolve=None) -> tuple[dict, int]:
     """(result, bytes read) for the XML resource file named `member` by the resource table;
     `infos` are the archive entries (at least those) carrying that name.
     `member` is only ever an exact key into this APK's ZIP index: never a host path."""
@@ -396,8 +421,9 @@ def examine_xml_file(zf: zipfile.ZipFile, infos: list, member: str,
     except ApkError as exc:
         result["errors"].append(str(exc))
         return result, len(data)
-    result.update(status="complete", root=root.tag, elements=_count(root),
-                  purpose=purpose(root), configuration=interpret(root))
+    kind, configuration = _interpret(root, resolve or _unresolved)
+    result.update(status="complete", root=root.tag, elements=_count(root), purpose=kind,
+                  configuration=configuration)
     return result, len(data)
 
 
@@ -429,8 +455,9 @@ def examine_xml_resources(path: Path, table, references: dict, warnings: list[st
                     entry["status"] = "malformed" if entry["errors"] else "missing"
                     entry["errors"] = entry["errors"] or ["the resource table gives no file"]
                 for member in members:
-                    result, used = examine_xml_file(zf, by_name.get(member, []), member,
-                                                    budget)
+                    result, used = examine_xml_file(
+                        zf, by_name.get(member, []), member, budget,
+                        lambda ref: table.resolve(int(ref[3:], 16)))
                     budget -= used
                     entry["files"].append(result)
                     if entry["status"] == "complete" and result["status"] != "complete":
@@ -445,7 +472,8 @@ def examine_xml_resources(path: Path, table, references: dict, warnings: list[st
 
 # Which configuration each <application> attribute refers to (by the file's root element).
 EXPECTED_PURPOSE = {"fullBackupContent": "backup-rules",
-                    "dataExtractionRules": "data-extraction-rules"}
+                    "dataExtractionRules": "data-extraction-rules",
+                    "networkSecurityConfig": network_security.PURPOSE}
 
 
 def _associate(findings: dict, warnings: list[str]) -> None:

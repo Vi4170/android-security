@@ -261,7 +261,7 @@ def test_evidence(store, fake):
     ready(store, fake)
     fake.apk = ref_apk()
     a = analyze_apk(apk_session(store), PKG, keep=False)
-    assert a.record["schema"] == 4 and a.record["status"] == "complete"
+    assert a.record["schema"] == 5 and a.record["status"] == "complete"
     assert a.record["xml_resources"][DER]["files"][0]["sha256"] == sha(RULES)
     b = analyze_apk(apk_session(store), PKG, keep=False)
     assert b.sha256 == a.sha256 and b.record == a.record

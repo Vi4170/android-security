@@ -27,7 +27,7 @@ def D(value):
     return {"value": value, "source": "declared"}
 
 
-ABSENT = {"value": None, "source": "not declared"}
+ABSENT = {"value": None, "source": "not_declared"}
 
 
 def rule(kind, domain=None, path=None, **attrs):
@@ -289,7 +289,7 @@ def test_evidence(store, fake):
     ready(store, fake)
     fake.apk = ref_apk(xml=FILES)
     a = analyze_apk(apk_session(store), PKG, keep=False)
-    assert a.record["schema"] == 4 and a.record["status"] == "complete"
+    assert a.record["schema"] == 5 and a.record["status"] == "complete"
     b = analyze_apk(apk_session(store), PKG, keep=False)
     assert b.sha256 == a.sha256 and b.record == a.record
     assert Evidence.create(a.kind, "T001", dict(reversed(list(a.record.items())))).sha256 == a.sha256
@@ -313,6 +313,6 @@ def test_cli(cli_env, fake, capsys):
     assert "  cloud-backup disableIfNoEncryptionCapabilities=true:" in out
     assert "    exclude  domain=database path=cache.db" in out
     assert "  device-transfer:" in out
-    assert "    include  domain=root path=(not declared)" in out
+    assert "    include  domain=root path=(not_declared)" in out
     assert "backup-rules (@xml/backup_rules, res/xml/backup_rules.xml): complete" in out
     assert not re.search(r"vulnerab|insecure|unsafe|exploit", out, re.I)

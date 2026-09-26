@@ -8,7 +8,7 @@ module reads nothing itself. A file is recognized by its root element only:
 
 Anything else has purpose "unknown" and is not interpreted. Every <include>/<exclude> is
 reported as declared: domain and path are {"value", "source"} where source is "declared",
-"not declared" (absent) or "unknown" (an unresolved @0x resource reference). No defaults
+"not_declared" (absent) or "unknown" (an unresolved @0x resource reference). No defaults
 are filled in, nothing is inferred about what data is or is not backed up, and nothing is
 judged: a rule is an observed declaration, not evidence of data access.
 """
@@ -42,7 +42,7 @@ def _show(value) -> str:
 
 def _declared(attrs: dict, name: str) -> dict:
     if name not in attrs:
-        return {"value": None, "source": "not declared"}
+        return {"value": None, "source": "not_declared"}
     value = attrs[name]
     if isinstance(value, str) and REFERENCE_RE.fullmatch(value):
         return {"value": value, "source": "unknown"}  # unresolved resource reference
@@ -129,7 +129,7 @@ def _rule(element) -> dict:
             "attributes": {k: v for k, v in attrs.items() if k not in ("domain", "path")},
             "warnings": [], "errors": []}
     domain = rule["domain"]
-    if domain["source"] == "not declared":
+    if domain["source"] == "not_declared":
         rule["errors"].append("missing required attribute domain")
     elif domain["source"] == "declared":
         if not isinstance(domain["value"], str):

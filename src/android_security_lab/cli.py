@@ -222,6 +222,66 @@ def _print_rules(reference: str, f: dict) -> None:
         print(f"  ! {_plain(note)}")
 
 
+def _source(field: dict) -> str:
+    """`declared = false`, `not_declared`, or `unknown (@0x...)`: always with its source."""
+    if field["source"] == "declared":
+        value = field["value"]
+        return f"declared = {str(value).lower() if isinstance(value, bool) else _plain(value)}"
+    return field["source"] + (f" ({_plain(field['value'])})" if field["value"] else "")
+
+
+def _print_anchors(anchors, indent: str) -> None:
+    if anchors is None:
+        print(f"{indent}trust anchors: not_declared")
+        return
+    print(f"{indent}trust anchors:" + ("" if anchors["certificates"] else " (none listed)"))
+    for cert in anchors["certificates"]:
+        src = cert["src"]
+        named = src.get("resource") or {}
+        label = (f"{named['reference']} ({src['value']})" if named.get("status") == "resolved"
+                 else f"{src['value']} (unresolved)" if src["kind"] == "resource"
+                 else src["value"])
+        print(f"{indent}  {src['kind'] or 'missing src'}: {_plain(label)}  "
+              f"overridePins: {_source(cert['overridePins'])}")
+
+
+def _print_network_security(reference: str, f: dict) -> None:
+    """Declared network security configuration (no verdicts)."""
+    c = f["configuration"]
+    print(f"network-security-config ({_plain(reference)}, {_plain(f['member'])}): {c['status']}")
+    base = c["base_config"]
+    if base is None:
+        print("  base-config: not_declared")
+    else:
+        print(f"  base-config cleartextTrafficPermitted: "
+              f"{_source(base['cleartextTrafficPermitted'])}")
+        _print_anchors(base["trust_anchors"], "    ")
+    for dc in c["domain_configs"]:
+        parent = "" if dc["parent"] is None else f" (inside domain-config[{dc['parent']}])"
+        print(f"  domain-config[{dc['index']}]{parent}:")
+        for d in dc["domains"]:
+            print(f"    domain {_plain(d['name']['value'])}  includeSubdomains: "
+                  f"{_source(d['includeSubdomains'])}")
+        print(f"    cleartextTrafficPermitted: {_source(dc['cleartextTrafficPermitted'])}")
+        if dc["trust_anchors"] is not None:
+            _print_anchors(dc["trust_anchors"], "    ")
+        pins = dc["pin_set"]
+        if pins is not None:
+            print(f"    pin-set: present, {len(pins['pins'])} pin(s), expiration: "
+                  f"{_source(pins['expiration'])}")
+            for pin in pins["pins"]:
+                print(f"      pin digest: {_source(pin['digest'])}  value present: "
+                      f"{str(pin['value_present']).lower()}")
+        for key, source in dc["inherits_from"].items():
+            print(f"    {key}: not declared here; inherits from {source or 'nothing in this file'}")
+    overrides = c["debug_overrides"]
+    print("  debug-overrides: " + ("present" if overrides else "not_declared"))
+    if overrides:
+        _print_anchors(overrides["trust_anchors"], "    ")
+    for note in c["errors"] + c["warnings"]:
+        print(f"  ! {_plain(note)}")
+
+
 def cmd_apk_analyze(args: argparse.Namespace) -> int:
     acquired = _acquire(args, Operation.APK_ANALYSIS,
                         lambda session: analyze_apk(session, args.package, keep=not args.no_save))
@@ -274,7 +334,9 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
                       f"member={_plain(f['member'])}  sha256={_plain(f['sha256'])}")
         for x in (record.get("xml_resources") or {}).values():
             for f in x["files"]:
-                if f.get("configuration"):
+                if (f.get("configuration") or {}).get("type") == "network-security-config":
+                    _print_network_security(x["reference"], f)
+                elif f.get("configuration"):
                     _print_rules(x["reference"], f)
         for warning in record["warnings"]:
             print(f"WARNING: {_plain(warning)}")

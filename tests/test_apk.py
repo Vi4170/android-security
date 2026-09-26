@@ -58,6 +58,9 @@ def axml(root, *, utf8=False, resource_ids=True, omit_end=False):
     ids, others = [], ["android", ANDROID_NS]
 
     def collect(node):
+        if isinstance(node, str):
+            others.append(node)
+            return
         tag, attrs, children = node
         others.append(tag)
         for key, value in attrs.items():
@@ -109,7 +112,9 @@ def axml(root, *, utf8=False, resource_ids=True, omit_end=False):
         out = (struct.pack("<HHIII", 0x0102, 16, 36 + len(body), 1, NO_INDEX)
                + struct.pack("<IIHHHHHH", NO_INDEX, idx(tag), 20, 20, len(attrs), 0, 0, 0) + body)
         for child in children:
-            out += element(child)
+            out += (struct.pack("<HHIIII", 0x0104, 16, 28, 1, NO_INDEX, idx(child))
+                    + struct.pack("<HBBI", 8, 0, 3, idx(child))) if isinstance(child, str) \
+                else element(child)
         if not omit_end:
             out += struct.pack("<HHIIIII", 0x0103, 16, 24, 1, NO_INDEX, NO_INDEX, idx(tag))
         return out
@@ -706,7 +711,8 @@ def test_services_receivers_providers(findings):
 
 def test_security_flags(findings):
     assert findings["flags"] == {"debuggable": True, "allowBackup": False,
-                                 "fullBackupContent": None, "dataExtractionRules": "@0x7f150000"}
+                                 "fullBackupContent": None, "dataExtractionRules": "@0x7f150000",
+                                 "networkSecurityConfig": None}
 
 
 @pytest.mark.parametrize("kw", [{"utf8": True}, {"resource_ids": False}])

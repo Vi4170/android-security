@@ -242,7 +242,7 @@ Every `<include>`/`<exclude>` is reported exactly as declared. `domain` and
 `path` each carry a `source`:
 
 - `declared`;
-- `not declared` when the attribute is absent;
+- `not_declared` when the attribute is absent;
 - `unknown` for an unresolved `@0x...` reference, with the raw value kept.
 
 Other attributes (such as `requireFlags`) and section attributes (such as
@@ -260,6 +260,48 @@ Up to 1,000 rules, 100 unsupported elements and 16 sections are recorded;
 anything beyond is counted. No defaults are filled in, and nothing is
 inferred or judged. A rule is a declaration in the APK, not evidence that any
 data is or isn't backed up or accessible.
+
+**Network security configuration.** `android:networkSecurityConfig` is now
+one of the reported `<application>` flags. The file it references is
+interpreted only if its root element is `<network-security-config>`.
+
+The report covers:
+
+- `base-config`: `cleartextTrafficPermitted` and its trust anchors;
+- each `domain-config`, including nested ones, with its index, parent and
+  depth:
+  - its domains, with the exact text and `includeSubdomains`;
+  - `cleartextTrafficPermitted`;
+  - its trust anchors;
+  - its `pin-set`: `expiration`, and each pin's digest, whether a value is
+    present, and its decoded length. The pin value itself is not stored;
+- `debug-overrides`: whether it is present, and its trust anchors. This says
+  nothing about whether the app is a debug build.
+
+Each trust-anchor `<certificates src>` is classified as `system`, `user`,
+`resource` or `other`, along with `overridePins`. A resource source is named
+through the resource table (for example `@raw/my_ca`) or marked unresolved.
+The certificate file is never read.
+
+Every value carries `declared`, `not_declared` or `unknown`, and no platform
+default is filled in. When a `domain-config` doesn't declare a setting,
+`inherits_from` names where it would come from in this file (the nearest
+declaring parent, or `base-config`, or null), without copying the value in.
+
+These are recorded with their location and make the status `partial`:
+
+- invalid booleans or dates;
+- invalid or missing domains;
+- a missing `src` or `digest`;
+- a pin value that isn't base64;
+- unrecognized digests or attributes;
+- repeated sections, of which the first is used;
+- unsupported elements, which are recorded along with their parent.
+
+Up to 256 domain configs, 1,024 domains, 256 certificate sources, 1,024 pins
+and 100 unsupported elements are recorded; anything beyond is counted.
+Element text is capped at 64 KiB per document. Nothing is tested, connected
+to, or judged.
 
 ZIP entries with unsafe names (for example `..`, absolute paths or control
 characters) are reported and never extracted. An attribute whose name claims
@@ -281,7 +323,7 @@ contents. Exit codes: `0` means analysed, `1` means an error, a `failed` or
 (including a package that isn't in the inventory).
 
 Limitations: only the base APK is acquired (split APKs are not), APK
-signatures are not verified, and only backup and data-extraction XML is interpreted (network security config is not yet).
+signatures are not verified, and only backup, data-extraction and network security configuration XML is interpreted.
 
 ## Layout
 
