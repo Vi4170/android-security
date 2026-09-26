@@ -37,8 +37,8 @@ def pool(strings, utf8=True):
         units = len(s.encode("utf-16-le")) // 2
         if utf8:
             raw = s.encode()
-            assert units < 128 and len(raw) < 128
-            data += bytes([units, len(raw)]) + raw + b"\0"
+            length = lambda n: bytes([n]) if n < 128 else bytes([0x80 | n >> 8, n & 0xFF])  # noqa: E731
+            data += length(units) + length(len(raw)) + raw + b"\0"
         else:
             data += struct.pack("<H", units) + s.encode("utf-16-le") + b"\0\0"
     data += b"\0" * (-len(data) % 4)
@@ -48,17 +48,19 @@ def pool(strings, utf8=True):
             + struct.pack(f"<{len(strings)}I", *offsets) + data)
 
 
-def type_chunk(tid, entries, flags=0, compact=False):
-    """entries: {entry index: key index}"""
+def type_chunk(tid, entries, flags=0, compact=False, values=None):
+    """entries: {entry index: key index}; values: {entry index: global string index}"""
+    values = values or {}
     sparse, off16 = flags & FLAG_SPARSE, flags & FLAG_OFFSET16
     count = len(entries) if sparse else (max(entries) + 1 if entries else 0)
     blobs, offsets = b"", {}
     for i in sorted(entries):
         offsets[i] = len(blobs)
         if compact:
-            blobs += struct.pack("<HHI", entries[i], 0x0008, 0)
+            blobs += struct.pack("<HHI", entries[i], 0x0308, values.get(i, 0))  # string
         else:
-            blobs += struct.pack("<HHI", 8, 0, entries[i]) + struct.pack("<HBBI", 8, 0, 3, 0)
+            blobs += (struct.pack("<HHI", 8, 0, entries[i])
+                      + struct.pack("<HBBI", 8, 0, 3, values.get(i, 0)))
     if sparse:
         index = b"".join(struct.pack("<HH", i, offsets[i] // 4) for i in sorted(entries))
     elif off16:
@@ -77,16 +79,22 @@ def package(pid, name, types, utf8=True, extra=b"", **type_kw):
     names = list(types)
     keys = list(dict.fromkeys(k for t in types.values() for k in t.values()))
     tpool, kpool = pool(names, utf8), pool(keys, utf8)
-    chunks = b"".join(type_chunk(ti, {i: keys.index(k) for i, k in types[tn].items()}, **type_kw)
-                      for ti, tn in enumerate(names, 1)) + extra
+    chunks = b"".join(
+        type_chunk(ti, {i: keys.index(k) for i, k in types[tn].items()},
+                   values={i: PATHS.index(f"res/{tn}/{k}.xml") for i, k in types[tn].items()
+                           if f"res/{tn}/{k}.xml" in PATHS}, **type_kw)
+        for ti, tn in enumerate(names, 1)) + extra
     head = (struct.pack("<HHII", 0x0200, 288, 288 + len(tpool) + len(kpool) + len(chunks), pid)
             + name.encode("utf-16-le")[:254].ljust(256, b"\0")
             + struct.pack("<IIIII", 288, len(names), 288 + len(tpool), len(keys), 0))
     return head + tpool + kpool + chunks
 
 
-def table(*packages):
-    body = pool(["res/xml/data_extraction_rules.xml"]) + b"".join(packages)
+PATHS = ["res/xml/data_extraction_rules.xml", "res/xml/backup_rules.xml"]  # value pool
+
+
+def table(*packages, paths=PATHS):
+    body = pool(paths) + b"".join(packages)
     return struct.pack("<HHII", 2, 12, 12 + len(body), len(packages)) + body
 
 
@@ -188,7 +196,7 @@ def patch(data, fmt, offset, *values):
     return bytes(buf)
 
 
-PKG_AT = 12 + len(pool(["res/xml/data_extraction_rules.xml"]))
+PKG_AT = 12 + len(pool(PATHS))
 TPOOL_AT = PKG_AT + 288
 KPOOL_AT = TPOOL_AT + len(pool(list(TYPES)))
 TYPES_AT = KPOOL_AT + len(pool(["data_extraction_rules", "backup_rules", "app_name"]))
@@ -290,7 +298,8 @@ def test_references_are_found_anywhere_in_findings():
 ])
 def test_unusable_tables_leave_everything_unresolved(data, error, status):
     warnings = []
-    out = resolve_references({"flags": {"x": "@0x7f020001"}}, data, error, warnings)
+    out, parsed = resolve_references({"flags": {"x": "@0x7f020001"}}, data, error, warnings)
+    assert parsed is None
     assert out["table"]["status"] == status
     assert out["references"] == {"@0x7f020001": {"id": "@0x7f020001", "status": "unresolved",
                                                  "reason": f"resource table {status}"}}
@@ -313,9 +322,14 @@ REF_MANIFEST = el("manifest", {"package": PKG, "android:versionCode": 42},
                                      "android:allowBackup": "@0x7f050000"}))
 
 
-def ref_apk(arsc=TABLE, **kw):
+RULES = axml(el("data-extraction-rules", {}, el("cloud-backup")))
+BACKUP = axml(el("full-backup-content"))
+XML_FILES = [("res/xml/data_extraction_rules.xml", RULES), ("res/xml/backup_rules.xml", BACKUP)]
+
+
+def ref_apk(arsc=TABLE, xml=XML_FILES, **kw):
     extra = [("resources.arsc", arsc)] if arsc is not None else []
-    return make_apk(axml(REF_MANIFEST), extra=extra + kw.get("extra", []))
+    return make_apk(axml(REF_MANIFEST), extra=extra + list(xml) + kw.get("extra", []))
 
 
 def test_apk_references_resolved(tmp_path):
@@ -375,7 +389,7 @@ def test_evidence(store, fake):
     fake.apk = ref_apk()
     a = analyze_apk(apk_session(store), PKG, keep=False)
     r = a.record
-    assert r["schema"] == 2 and r["status"] == "complete"
+    assert r["schema"] == 3 and r["status"] == "complete"
     assert r["resources"]["references"]["@0x7f020001"]["status"] == "resolved"
     assert r["resources"]["references"]["@0x7f050000"]["status"] == "unresolved"
     b = analyze_apk(apk_session(store), PKG, keep=False)

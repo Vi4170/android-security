@@ -126,9 +126,22 @@ of `resources.arsc` and their type and key string pools. It supports dense,
 flags. It checks every offset and count against the enclosing chunk, and caps
 the number of packages, strings per pool, decoded text, named entries and
 entry slots visited. An ID that the table doesn't name, or names differently
-in different configurations, is reported unresolved, never guessed. APK
-analysis evidence is schema 2, which adds a `resources` section with the table
-status and every reference's result.
+in different configurations, is reported unresolved, never guessed. For `xml` resources, the table also records the entry's string value,
+which is an index into the global value pool naming the resource's file. That
+string is decoded only when needed, and at most 4 KiB.
+
+**APK resource -> APK ZIP member -> bounded parser.** The manifest-analysis
+module (`analysis/manifest.py`) looks up each resolved `@xml` reference's
+files by exact name in this APK's ZIP index. Unsafe names are refused before
+any lookup, and each file is read into memory with its own limit and a shared
+total. Files are hashed, and binary XML is parsed with the manifest's parser
+(which also has element, depth, attribute and decode limits). No host path is
+ever built, and nothing is extracted.
+
+APK analysis evidence is schema 3. Schema 2 added `resources` (the table
+status and every reference's result). Schema 3 adds `xml_resources`: for each
+reference, its status, errors and files (member, size, SHA-256, format,
+status, root element, element count, warnings and errors).
 
 **APK analysis != APK execution.** `analysis/manifest.py` reads one bounded
 ZIP member into memory and decodes it with a bounds-checked AXML parser.

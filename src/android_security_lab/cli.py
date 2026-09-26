@@ -243,6 +243,10 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
                 if c["exported"] is not False:
                     print(f"  exported?   {c['element']:<14} {_plain(c['name'])}  "
                           f"exported={_plain(c['exported'])} ({c['exported_basis']})")
+        for ref, x in (record.get("xml_resources") or {}).items():
+            for f in x["files"] or [{"member": None, "sha256": None}]:
+                print(f"  xml         {_plain(x['reference'])} ({ref})  {x['status']}  "
+                      f"member={_plain(f['member'])}  sha256={_plain(f['sha256'])}")
         for warning in record["warnings"]:
             print(f"WARNING: {_plain(warning)}")
         for error in record["errors"]:

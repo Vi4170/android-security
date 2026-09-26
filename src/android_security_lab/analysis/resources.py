@@ -9,7 +9,9 @@ resources and never interprets resource values:
 
 A resource ID is 0xPPTTEEEE: package id PP, type id TT (1-based into the type-name pool),
 entry index EEEE. Dense 32-bit, 16-bit (FLAG_OFFSET16) and sparse (FLAG_SPARSE) offset
-tables and compact entries are read; any other type flag is refused. Every offset and count
+tables and compact entries are read; any other type flag is refused. For `xml` resources
+the entry's string value (an index into the table's global value pool) is kept too: it is
+the name of the resource's file inside the APK, decoded only when asked for. Every offset and count
 is checked against its enclosing chunk before it is used; anything malformed is an
 ApkError. An ID the table does not name, or names inconsistently, is reported unresolved:
 names are never guessed.
@@ -29,10 +31,14 @@ MAX_SLOTS = 8_000_000  # entry-table slots visited across all type chunks (bound
 # (real apps stay under ~3M) if analysis must be faster.
 MAX_STRINGS = 500_000  # per string pool, checked before its offsets are unpacked
 MAX_POOL_TEXT = 16 * 1024 * 1024  # decoded bytes per string pool
+MAX_FILES = 8  # distinct file values (configurations) per xml resource
+MAX_FILE_REFS = 50_000  # xml file values across the table
+MAX_VALUE_STRING = 4096  # encoded bytes of a single value string decoded on demand
 
 RES_STRING_POOL, RES_TABLE, RES_TABLE_PACKAGE, RES_TABLE_TYPE = 0x0001, 0x0002, 0x0200, 0x0201
 UTF8_FLAG = 0x100
-FLAG_SPARSE, FLAG_OFFSET16, ENTRY_FLAG_COMPACT = 0x01, 0x02, 0x0008
+FLAG_SPARSE, FLAG_OFFSET16, ENTRY_FLAG_COMPLEX, ENTRY_FLAG_COMPACT = 0x01, 0x02, 0x0001, 0x0008
+TYPE_STRING = 0x03
 NO_ENTRY32, NO_ENTRY16 = 0xFFFFFFFF, 0xFFFF
 REFERENCE_RE = re.compile(r"@0x[0-9a-f]{8}")
 
@@ -63,29 +69,51 @@ def string_pool(buf: bytes, start: int, header: int, end: int, budget: int) -> l
     offsets = struct.unpack_from(f"<{count}I", buf, start + header)
     base, utf8, out = start + strings_start, flags & UTF8_FLAG, []
     for off in offsets:
-        p = base + off
-        if p >= end:
-            raise ApkError("string offset outside the string pool")
-        if utf8:
-            for _ in range(2):  # UTF-16 length (skipped), then UTF-8 byte length
-                n = buf[p]
-                n, p = ((n & 0x7F) << 8 | buf[p + 1], p + 2) if n & 0x80 else (n, p + 1)
-            raw, enc = buf[p:p + n], "utf-8"
-        else:
-            n = struct.unpack_from("<H", buf, p)[0]
-            if n & 0x8000:
-                n, p = (n & 0x7FFF) << 16 | struct.unpack_from("<H", buf, p + 2)[0], p + 4
-            else:
-                p += 2
-            n *= 2
-            raw, enc = buf[p:p + n], "utf-16-le"
-        if p + n > end:
-            raise ApkError("string runs past the string pool")
+        text, n = _string_at(buf, base + off, utf8, end)
         budget -= n  # offsets may all point at one long string: bound the total decoded
         if budget < 0:
             raise ApkError("string pool decodes to too much data")
-        out.append(raw.decode(enc, "replace"))
+        out.append(text)
     return out
+
+
+def _string_at(buf: bytes, p: int, utf8: int, end: int,
+               limit: int | None = None) -> tuple[str, int]:
+    """(string, encoded byte length) at `p`, which with its data must lie before `end`;
+    refused before decoding if longer than `limit` encoded bytes."""
+    if p >= end:
+        raise ApkError("string offset outside the string pool")
+    if utf8:
+        for _ in range(2):  # UTF-16 length (skipped), then UTF-8 byte length
+            n = buf[p]
+            n, p = ((n & 0x7F) << 8 | buf[p + 1], p + 2) if n & 0x80 else (n, p + 1)
+        raw, enc = buf[p:p + n], "utf-8"
+    else:
+        n = struct.unpack_from("<H", buf, p)[0]
+        if n & 0x8000:
+            n, p = (n & 0x7FFF) << 16 | struct.unpack_from("<H", buf, p + 2)[0], p + 4
+        else:
+            p += 2
+        n *= 2
+        raw, enc = buf[p:p + n], "utf-16-le"
+    if p + n > end:
+        raise ApkError("string runs past the string pool")
+    if limit is not None and n > limit:
+        raise ApkError(f"string longer than {limit} bytes")
+    return raw.decode(enc, "replace"), n
+
+
+def pool_string(buf: bytes, start: int, header: int, end: int, index: int,
+                limit: int = MAX_VALUE_STRING) -> str:
+    """Decode only string `index` of the ResStringPool chunk spanning [start, end), at most
+    `limit` encoded bytes."""
+    if header < 28:
+        raise ApkError("string pool header too small")
+    count, _styles, flags, strings_start = struct.unpack_from("<IIII", buf, start + 8)
+    if count > (end - start - header) // 4 or not 0 <= index < count:
+        raise ApkError(f"string index {index} out of range")
+    off = struct.unpack_from("<I", buf, start + header + 4 * index)[0]
+    return _string_at(buf, start + strings_start + off, flags & UTF8_FLAG, end, limit)[0]
 
 
 @dataclass
@@ -94,6 +122,22 @@ class ResourceTable:
     names: dict[int, tuple[str, str]] = field(default_factory=dict)  # id -> (type, entry)
     conflicts: set[int] = field(default_factory=set)  # ids named differently by two configs
     slots: int = 0  # parse budget: entry-table slots still allowed
+    # xml resources only: id -> indexes into the global value string pool (their file names)
+    files: dict[int, set[int]] = field(default_factory=dict)
+    file_refs: int = 0
+    buf: bytes = field(default=b"", repr=False)
+    value_pool: tuple[int, int, int] | None = None  # (start, header, end) in buf
+
+    def file_paths(self, res_id: int) -> list[str]:
+        """The APK member names the table gives as the file of xml resource `res_id`
+        (one per distinct configuration value), decoded on demand. [] if none."""
+        indexes = sorted(self.files.get(res_id, ()))
+        if indexes and self.value_pool is None:
+            raise ApkError("resource table has no value string pool")
+        try:
+            return [pool_string(self.buf, *self.value_pool, i) for i in indexes]
+        except (struct.error, IndexError) as exc:
+            raise ApkError(f"resources.arsc value pool is malformed: {exc}") from None
 
     def resolve(self, res_id) -> dict:
         """{"id", "status": resolved | unresolved | invalid, ...}; never a guessed name."""
@@ -124,15 +168,19 @@ def _parse_table(buf: bytes) -> ResourceTable:
     ctype, header, size = chunk(buf, 0, len(buf))
     if ctype != RES_TABLE or header < 12:
         raise ApkError("not an Android resource table")
-    table, off = ResourceTable(), header
+    table, off = ResourceTable(buf=buf), header
     table.slots = MAX_SLOTS
     while off < size:
         ctype, cheader, csize = chunk(buf, off, size)
-        if ctype == RES_TABLE_PACKAGE:
+        if ctype == RES_STRING_POOL:
+            if table.value_pool is not None:
+                raise ApkError("more than one global string pool")
+            table.value_pool = (off, cheader, off + csize)
+        elif ctype == RES_TABLE_PACKAGE:
             if len(table.packages) >= MAX_PACKAGES:
                 raise ApkError(f"more than {MAX_PACKAGES} packages")
             _package(buf, off, cheader, off + csize, table)
-        off += csize  # the global value string pool and anything else are not needed
+        off += csize  # anything else is not needed
     return table
 
 
@@ -214,6 +262,20 @@ def _type(buf: bytes, off: int, header: int, end: int, pid: int, types: list[str
             table.names[res_id] = name
         elif table.names[res_id] != name:
             table.conflicts.add(res_id)
+        if rtype == "xml":  # its value names the resource's file inside the APK
+            if eflags & ENTRY_FLAG_COMPACT:
+                dtype, data = eflags >> 8, struct.unpack_from("<I", buf, entry + 4)[0]
+            elif eflags & ENTRY_FLAG_COMPLEX:
+                continue
+            else:
+                if entry + esize + 8 > end:
+                    raise ApkError("resource value outside its type chunk")
+                _vsize, _res0, dtype, data = struct.unpack_from("<HBBI", buf, entry + esize)
+            if dtype == TYPE_STRING and data not in table.files.setdefault(res_id, set()):
+                table.file_refs += 1
+                if len(table.files[res_id]) >= MAX_FILES or table.file_refs > MAX_FILE_REFS:
+                    raise ApkError("too many xml file values in the resource table")
+                table.files[res_id].add(data)
 
 
 def references(value) -> set[str]:
@@ -225,8 +287,9 @@ def references(value) -> set[str]:
 
 
 def resolve_references(findings: dict, data: bytes | None, error: str | None,
-                       warnings: list[str]) -> dict:
-    """The evidence "resources" section: table status and each reference's resolution."""
+                       warnings: list[str]) -> tuple[dict, ResourceTable | None]:
+    """(the evidence "resources" section: table status and each reference's resolution,
+    the parsed table or None)."""
     table = None
     if error:
         status = {"status": "failed", "error": error}
@@ -247,4 +310,4 @@ def resolve_references(findings: dict, data: bytes | None, error: str | None,
         resolved[ref] = (table.resolve(int(ref[3:], 16)) if table else
                          {"id": ref, "status": "unresolved",
                           "reason": f"resource table {status['status']}"})
-    return {"table": status, "references": resolved}
+    return {"table": status, "references": resolved}, table

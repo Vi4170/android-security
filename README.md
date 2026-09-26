@@ -159,8 +159,9 @@ to 512 MiB. It is hashed (SHA-256) and saved as
 never used.
 
 The analysis is local and uses only the standard library. Only
-`AndroidManifest.xml` (up to 4 MiB) and `resources.arsc` (up to 64 MiB) are
-decompressed, into memory. Nothing is
+`AndroidManifest.xml` (up to 4 MiB), `resources.arsc` (up to 64 MiB) and the
+XML files named for referenced `@xml` resources (see below) are decompressed,
+into memory. Nothing is
 extracted to disk, and no code, native library or resource from the APK is
 loaded or run. The manifest is decoded by a bounds-checked parser for
 Android's binary XML format. The following are refused rather than guessed
@@ -196,8 +197,35 @@ unchanged in `flags`, and the CLI shows `@xml/name (@0x...)` or
 
 The table is read in a bounded way (see `analysis/resources.py` for the
 limits). A table that is malformed, oversized or duplicated is marked
-`failed` with a warning, and the rest of the analysis carries on. Resource
-values and the XML files they point to are not read yet.
+`failed` with a warning, and the rest of the analysis carries on.
+
+**Referenced XML resources.** Each resolved `@xml/...` reference is looked up
+through the resource table. The table records the file inside the APK that
+holds the resource (for example `res/xml/data_extraction_rules.xml`, or an
+obfuscated name), with one file per configuration and at most 8.
+
+That name is used only as an exact key into this APK's ZIP index. It never
+becomes a host path, and nothing is extracted. Names that are absolute,
+contain `..`, backslashes, a drive letter or control characters, or are
+longer than 1024 characters are refused before any lookup.
+
+Each file is read into memory: at most 1 MiB each, 8 MiB across all files,
+and 32 resources. Its SHA-256 is recorded, and Android binary XML is parsed by
+the same bounded parser as the manifest (at most 50,000 elements, a depth of
+64, and 1,024 attributes per element). Text XML and other data are hashed but
+reported `unsupported`, not parsed.
+
+Each resource gets one of these statuses:
+
+- `complete`;
+- `missing`: the table gives no file, or the member isn't in the APK;
+- `malformed`: an unsafe or duplicated name, a limit exceeded, or a parse
+  error;
+- `unsupported`: not binary XML.
+
+Any status other than `complete` adds a warning. Only the structure is
+recorded (root element and element count). What the XML configures isn't
+interpreted yet.
 
 ZIP entries with unsafe names (for example `..`, absolute paths or control
 characters) are reported and never extracted. An attribute whose name claims
@@ -219,7 +247,7 @@ contents. Exit codes: `0` means analysed, `1` means an error, a `failed` or
 (including a package that isn't in the inventory).
 
 Limitations: only the base APK is acquired (split APKs are not), APK
-signatures are not verified, and the XML files that resources point to are not read.
+signatures are not verified, and referenced XML is parsed but not yet interpreted.
 
 ## Layout
 

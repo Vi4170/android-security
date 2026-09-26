@@ -1,8 +1,9 @@
 """Offline static analysis of an APK's AndroidManifest.xml. The APK is untrusted input.
 
-Only `AndroidManifest.xml` is ever decompressed (at most MAX_MANIFEST bytes, read into
-memory); nothing is extracted to disk and no APK code, native library or resource is
-loaded or run. The manifest is Android binary XML (AXML), decoded by the small bounds-
+Only `AndroidManifest.xml`, `resources.arsc` and the XML resource files that the resource
+table names for resolved @xml references are ever decompressed (each bounded, read into
+memory, looked up by exact name in the ZIP index); nothing is extracted to disk and no
+APK code, native library or resource is loaded or run. The manifest is Android binary XML (AXML), decoded by the small bounds-
 checked parser below; any structural problem is an ApkError, never a guess.
 
 Attributes are identified by their Android resource ID where it is known (ATTR_IDS), as
@@ -12,6 +13,7 @@ trusted and is reported. Findings are observed facts: nothing is labelled vulner
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import zipfile
 import zlib
@@ -25,6 +27,11 @@ MAX_MANIFEST = 4 * 1024 * 1024  # bytes decompressed; real manifests are KBs
 MAX_ENTRIES = 100_000
 MAX_ELEMENTS = 50_000
 MAX_DEPTH = 64
+MAX_ATTRIBUTES = 1024  # per element
+MAX_XML = 1024 * 1024  # bytes per referenced XML resource file
+MAX_XML_TOTAL = 8 * 1024 * 1024  # bytes read across all referenced XML resource files
+MAX_XML_RESOURCES = 32  # referenced XML resources examined per APK
+MAX_MEMBER_NAME = 1024
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 MANIFEST = "AndroidManifest.xml"
 TABLE = "resources.arsc"
@@ -66,23 +73,27 @@ def _unsafe_name(name: str) -> bool:
             or (len(name) > 1 and name[1] == ":") or not name.isprintable())
 
 
-def _read_table(zf: zipfile.ZipFile, infos: list) -> tuple[bytes | None, str | None]:
-    """(resources.arsc bytes or None if absent, or an error): bounded, never fatal."""
-    tables = [i for i in infos if i.filename == TABLE]
-    if not tables:
+def _read_member(zf: zipfile.ZipFile, infos: list, name: str,
+                 limit: int) -> tuple[bytes | None, str | None]:
+    """(bytes of archive member `name`, or None if absent, or an error): an exact lookup in
+    the ZIP index, read into memory, at most `limit` bytes. Never extracts, never fatal."""
+    members = [i for i in infos if i.filename == name]
+    if not members:
         return None, None
-    if len(tables) > 1:
-        return None, "APK has more than one resources.arsc entry"
-    if tables[0].file_size > MAX_TABLE:
-        return None, f"resources.arsc is larger than {MAX_TABLE} bytes"
+    if len(members) > 1:
+        return None, f"APK has more than one {name} entry"
+    if members[0].is_dir():
+        return None, f"{name} is a directory entry"
+    if members[0].file_size > limit:
+        return None, f"{name} is larger than {limit} bytes"
     try:
-        with zf.open(tables[0]) as fh:
-            data = fh.read(MAX_TABLE + 1)
+        with zf.open(members[0]) as fh:
+            data = fh.read(limit + 1)
     except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError,
             NotImplementedError, ValueError) as exc:
-        return None, f"resources.arsc is unreadable: {type(exc).__name__}: {exc}"
-    if len(data) > MAX_TABLE:
-        return None, f"resources.arsc decompresses to more than {MAX_TABLE} bytes"
+        return None, f"{name} is unreadable: {type(exc).__name__}: {exc}"
+    if len(data) > limit:
+        return None, f"{name} decompresses to more than {limit} bytes"
     return data, None
 
 
@@ -116,7 +127,7 @@ def read_manifest(path: Path) -> tuple[bytes, dict, tuple[bytes | None, str | No
                 raise ApkError(f"AndroidManifest.xml is larger than {MAX_MANIFEST} bytes")
             with zf.open(manifests[0]) as fh:
                 data = fh.read(MAX_MANIFEST + 1)  # the declared size may lie
-            table = _read_table(zf, infos)
+            table = _read_member(zf, infos, TABLE, MAX_TABLE)
     except ApkError:
         raise
     except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError,
@@ -148,23 +159,27 @@ def _value(dtype: int, data: int, raw: int, s) -> object:
     return f"0x{data:08x} (value type 0x{dtype:02x})"
 
 
-def parse_axml(buf: bytes, warnings: list[str] | None = None) -> Element:
-    """Decode Android binary XML into an Element tree. Raises ApkError if malformed."""
+def parse_axml(buf: bytes, warnings: list[str] | None = None,
+               name: str = MANIFEST) -> Element:
+    """Decode Android binary XML into an Element tree. Raises ApkError if malformed;
+    `name` only labels the messages."""
     warnings = [] if warnings is None else warnings
     try:
-        return _parse_axml(buf, warnings)
+        return _parse_axml(buf, warnings, name)
     except (struct.error, IndexError) as exc:
-        raise ApkError(f"AndroidManifest.xml is malformed: {exc}") from None
+        raise ApkError(f"{name} is malformed: {exc}") from None
+    except ApkError as exc:  # every message names the file it is about
+        raise ApkError(str(exc) if str(exc).startswith(name) else f"{name}: {exc}") from None
 
 
-def _parse_axml(buf: bytes, warnings: list[str]) -> Element:
+def _parse_axml(buf: bytes, warnings: list[str], label: str) -> Element:
     if len(buf) < 8:
-        raise ApkError("AndroidManifest.xml is too short to be binary XML")
+        raise ApkError(f"{label} is too short to be binary XML")
     ctype, header, size = struct.unpack_from("<HHI", buf, 0)
     if ctype != RES_XML or header < 8 or size < 8:
-        raise ApkError("AndroidManifest.xml is not Android binary XML")
+        raise ApkError(f"{label} is not Android binary XML")
     if size > len(buf):
-        raise ApkError("AndroidManifest.xml is malformed: truncated")
+        raise ApkError(f"{label} is malformed: truncated")
     strings: list[str] | None = None
     resmap: tuple = ()
     stack: list[Element] = []
@@ -187,16 +202,18 @@ def _parse_axml(buf: bytes, warnings: list[str]) -> Element:
         if ctype == RES_STRING_POOL:
             if strings is not None:
                 raise ApkError("more than one string pool")
-            strings = string_pool(buf, off, header, end, 2 * MAX_MANIFEST)
+            strings = string_pool(buf, off, header, end, 2 * len(buf))
         elif ctype == RES_XML_RESOURCE_MAP:
             resmap = struct.unpack_from(f"<{(csize - header) // 4}I", buf, off + header)
         elif ctype == RES_XML_START_ELEMENT:
             elements += 1
             if elements > MAX_ELEMENTS or len(stack) >= MAX_DEPTH:
-                raise ApkError("manifest exceeds element count or depth limits")
+                raise ApkError("exceeds element count or depth limits")
             _ns, name, attr_start, attr_size, attr_count = struct.unpack_from(
                 "<IIHHH", buf, off + header)
             first = off + header + attr_start
+            if attr_count > MAX_ATTRIBUTES:
+                raise ApkError(f"element has more than {MAX_ATTRIBUTES} attributes")
             if attr_size < 20 or first + attr_count * attr_size > end:
                 raise ApkError("attributes run past their element")
             el = Element(s(name) or "")
@@ -223,7 +240,7 @@ def _parse_axml(buf: bytes, warnings: list[str]) -> Element:
             stack.pop()
         off = end  # namespaces, CDATA and unknown chunks are skipped
     if root is None or stack:
-        raise ApkError("manifest has no complete root element")
+        raise ApkError("no complete root element")
     return root
 
 
@@ -328,12 +345,111 @@ def analyze_manifest(root: Element, warnings: list[str]) -> dict:
     }
 
 
+# -- referenced XML resources -----------------------------------------------------
+
+def _xml_format(data: bytes) -> str:
+    if data[:2] == b"\x03\x00":
+        return "binary-xml"
+    if data.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] == b"<":
+        return "text-xml"
+    return "unknown"
+
+
+def _count(root: Element) -> int:
+    count, stack = 0, [root]
+    while stack:
+        el = stack.pop()
+        count += 1
+        stack.extend(el.children)
+    return count
+
+
+def examine_xml_file(zf: zipfile.ZipFile, infos: list, member: str,
+                     budget: int) -> tuple[dict, int]:
+    """(result, bytes read) for the XML resource file named `member` by the resource table;
+    `infos` are the archive entries (at least those) carrying that name.
+    `member` is only ever an exact key into this APK's ZIP index: never a host path."""
+    safe = (isinstance(member, str) and 0 < len(member) <= MAX_MEMBER_NAME
+            and not _unsafe_name(member))
+    result = {"member": member if safe else ascii(member)[:120], "size": None, "sha256": None,
+              "format": None, "status": "malformed", "root": None, "elements": None,
+              "warnings": [], "errors": []}
+    if not safe:
+        result["errors"].append("unsafe or overlong archive member name; not looked up")
+        return result, 0
+    data, error = _read_member(zf, infos, member, min(MAX_XML, budget))
+    if error:
+        result["errors"].append(error)
+        return result, 0
+    if data is None:
+        result.update(status="missing", errors=["no such member in the APK"])
+        return result, 0
+    result.update(size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                  format=_xml_format(data))
+    if result["format"] != "binary-xml":
+        result.update(status="unsupported",
+                      errors=[f"{result['format']} is not parsed (only Android binary XML)"])
+        return result, len(data)
+    try:
+        root = parse_axml(data, result["warnings"], name=member)
+    except ApkError as exc:
+        result["errors"].append(str(exc))
+        return result, len(data)
+    result.update(status="complete", root=root.tag, elements=_count(root))
+    return result, len(data)
+
+
+def examine_xml_resources(path: Path, table, references: dict, warnings: list[str]) -> dict:
+    """Locate and parse the files of the resolved @xml references, inside this APK only.
+    Structure only: nothing here interprets what the XML configures."""
+    refs = [(ref, r) for ref, r in sorted(references.items())
+            if r["status"] == "resolved" and r["type"] == "xml"]
+    if len(refs) > MAX_XML_RESOURCES:
+        warnings.append(f"only the first {MAX_XML_RESOURCES} of {len(refs)} XML resources examined")
+        refs = refs[:MAX_XML_RESOURCES]
+    out: dict = {}
+    if not refs:
+        return out
+    budget = MAX_XML_TOTAL
+    try:
+        with zipfile.ZipFile(path) as zf:  # the APK read_manifest() already validated
+            by_name: dict[str, list] = {}  # one pass over the index, then O(1) lookups
+            for info in zf.infolist():
+                by_name.setdefault(info.filename, []).append(info)
+            for ref, r in refs:
+                entry = {"reference": r["reference"], "status": "complete", "files": [],
+                         "errors": []}
+                try:
+                    members = table.file_paths(int(ref[3:], 16))
+                except ApkError as exc:
+                    members, entry["errors"] = [], [str(exc)]
+                if not members:
+                    entry["status"] = "malformed" if entry["errors"] else "missing"
+                    entry["errors"] = entry["errors"] or ["the resource table gives no file"]
+                for member in members:
+                    result, used = examine_xml_file(zf, by_name.get(member, []), member,
+                                                    budget)
+                    budget -= used
+                    entry["files"].append(result)
+                    if entry["status"] == "complete" and result["status"] != "complete":
+                        entry["status"] = result["status"]
+                if entry["status"] != "complete":
+                    warnings.append(f"XML resource {r['reference']} ({ref}): {entry['status']}")
+                out[ref] = entry
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError) as exc:
+        warnings.append(f"XML resources not examined: {type(exc).__name__}")
+    return out
+
+
 def parse_apk(path: Path) -> dict:
     """ZIP facts plus manifest findings and warnings. Raises ApkError if unanalysable."""
     data, facts, (table, table_error) = read_manifest(path)
     warnings: list[str] = []
     findings = analyze_manifest(parse_axml(data, warnings), warnings)
-    findings["resources"] = resolve_references(findings, table, table_error, warnings)
+    findings["resources"], parsed_table = resolve_references(findings, table, table_error,
+                                                             warnings)
+    findings["xml_resources"] = examine_xml_resources(
+        path, parsed_table, findings["resources"]["references"], warnings)
     if facts["unsafe_name_count"]:
         warnings.append(f"{facts['unsafe_name_count']} ZIP entries have unsafe names "
                         "(never extracted)")
