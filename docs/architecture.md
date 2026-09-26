@@ -9,7 +9,7 @@ All code lives under `src/android_security_lab/`. Each package has one job.
 | `config`        | Paths and defaults (data directory)                           | implemented |
 | `acquisition`   | Read-only collection: device info, package inventory, APKs    | partial     |
 | `evidence`      | Evidence records: canonical JSON, SHA-256, local JSON files   | partial     |
-| `analysis`      | Offline static analysis (APK manifest)                        | partial     |
+| `analysis`      | Offline static analysis (APK manifest, resource-table names)  | partial     |
 | `reporting`     | Structured assessment reports                                 | placeholder |
 | `cli.py`        | argparse front end (`python -m android_security_lab ...`)     | implemented |
 
@@ -118,6 +118,17 @@ is at most 24 hours old. `apk_path_problem()` then limits the path to `.apk`
 files under the system and app install directories. The session checks the
 path again before running `adb pull`, which uses adb's file-transfer protocol
 rather than the device shell.
+
+**Resource ID -> table -> name, or explicitly unresolved.**
+`analysis/resources.py` takes bytes only. It reads the package and type chunks
+of `resources.arsc` and their type and key string pools. It supports dense,
+16-bit and sparse entry tables and compact entries, and refuses other type
+flags. It checks every offset and count against the enclosing chunk, and caps
+the number of packages, strings per pool, decoded text, named entries and
+entry slots visited. An ID that the table doesn't name, or names differently
+in different configurations, is reported unresolved, never guessed. APK
+analysis evidence is schema 2, which adds a `resources` section with the table
+status and every reference's result.
 
 **APK analysis != APK execution.** `analysis/manifest.py` reads one bounded
 ZIP member into memory and decodes it with a bounds-checked AXML parser.

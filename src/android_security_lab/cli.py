@@ -187,6 +187,16 @@ def _plain(value) -> str:
     return text if text.isprintable() and len(text) <= 200 else ascii(text)[:200]
 
 
+def _resource(value, refs: dict) -> str:
+    """A manifest value, with its resource-table name when it is a resolved reference."""
+    ref = refs.get(value) if isinstance(value, str) else None
+    if ref is None:
+        return _plain(value)
+    if ref["status"] == "resolved":
+        return f"{_plain(ref['reference'])} ({value})"
+    return f"{value} ({ref['status']})"
+
+
 def cmd_apk_analyze(args: argparse.Namespace) -> int:
     acquired = _acquire(args, Operation.APK_ANALYSIS,
                         lambda session: analyze_apk(session, args.package, keep=not args.no_save))
@@ -196,6 +206,8 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
     record = evidence.record
     if not args.json:
         apk, manifest = record["apk"], record["manifest"] or {}
+        resources = record["resources"] or {"table": {"status": "not read"}, "references": {}}
+        table, refs = resources["table"], resources["references"]
         rows = [
             ("Target", f"{record['target_id']}  (status {record['status']})"),
             ("Package", record["package"]),
@@ -211,8 +223,10 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
                 ("Version", f"{_plain(manifest['version_name'])} "
                             f"(code {_plain(manifest['version_code'])})"),
                 ("SDK", f"min {_plain(manifest['min_sdk'])}, target {_plain(manifest['target_sdk'])}"),
-                ("Flags", ", ".join(f"{k}={_plain(v)}" for k, v in record["flags"].items())
+                ("Flags", ", ".join(f"{k}={_resource(v, refs)}" for k, v in record["flags"].items())
                  + "  (- = not declared)"),
+            ("Resource table", f"{table['status']}, {len(refs)} references "
+                               f"({sum(r['status'] == 'resolved' for r in refs.values())} resolved)"),
                 ("Permissions", str(len(record["permissions"]))),
             ]
             rows += [(kind.capitalize(), f"{len(items)} ({sum(c['exported'] is True for c in items)}"

@@ -19,16 +19,18 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .resources import MAX_TABLE, ApkError, resolve_references, string_pool
+
 MAX_MANIFEST = 4 * 1024 * 1024  # bytes decompressed; real manifests are KBs
 MAX_ENTRIES = 100_000
 MAX_ELEMENTS = 50_000
 MAX_DEPTH = 64
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 MANIFEST = "AndroidManifest.xml"
+TABLE = "resources.arsc"
 
 RES_STRING_POOL, RES_XML, RES_XML_START_ELEMENT, RES_XML_END_ELEMENT, RES_XML_RESOURCE_MAP = (
     0x0001, 0x0003, 0x0102, 0x0103, 0x0180)
-UTF8_FLAG = 0x100
 NO_INDEX = 0xFFFFFFFF
 TYPE_NULL, TYPE_REFERENCE, TYPE_STRING = 0x00, 0x01, 0x03
 TYPE_INT_DEC, TYPE_INT_HEX, TYPE_INT_BOOLEAN = 0x10, 0x11, 0x12
@@ -45,10 +47,6 @@ KNOWN_NAMES = frozenset(ATTR_IDS.values())
 COMPONENTS = {"activity": "activities", "activity-alias": "activities", "service": "services",
               "receiver": "receivers", "provider": "providers"}
 FLAGS = ("debuggable", "allowBackup", "fullBackupContent", "dataExtractionRules")
-
-
-class ApkError(ValueError):
-    """The APK or its manifest cannot be analysed."""
 
 
 @dataclass
@@ -68,8 +66,29 @@ def _unsafe_name(name: str) -> bool:
             or (len(name) > 1 and name[1] == ":") or not name.isprintable())
 
 
-def read_manifest(path: Path) -> tuple[bytes, dict]:
-    """(AndroidManifest.xml bytes, ZIP facts). Reads that one member only, bounded."""
+def _read_table(zf: zipfile.ZipFile, infos: list) -> tuple[bytes | None, str | None]:
+    """(resources.arsc bytes or None if absent, or an error): bounded, never fatal."""
+    tables = [i for i in infos if i.filename == TABLE]
+    if not tables:
+        return None, None
+    if len(tables) > 1:
+        return None, "APK has more than one resources.arsc entry"
+    if tables[0].file_size > MAX_TABLE:
+        return None, f"resources.arsc is larger than {MAX_TABLE} bytes"
+    try:
+        with zf.open(tables[0]) as fh:
+            data = fh.read(MAX_TABLE + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError,
+            NotImplementedError, ValueError) as exc:
+        return None, f"resources.arsc is unreadable: {type(exc).__name__}: {exc}"
+    if len(data) > MAX_TABLE:
+        return None, f"resources.arsc decompresses to more than {MAX_TABLE} bytes"
+    return data, None
+
+
+def read_manifest(path: Path) -> tuple[bytes, dict, tuple[bytes | None, str | None]]:
+    """(AndroidManifest.xml bytes, ZIP facts, (resources.arsc bytes, error)). Reads those
+    two members only, bounded; the resource table is optional."""
     try:
         # ZipFile() builds an object per central-directory entry, so read the declared count
         # from the end record first (zipfile's own reader of it) and refuse before that.
@@ -97,6 +116,7 @@ def read_manifest(path: Path) -> tuple[bytes, dict]:
                 raise ApkError(f"AndroidManifest.xml is larger than {MAX_MANIFEST} bytes")
             with zf.open(manifests[0]) as fh:
                 data = fh.read(MAX_MANIFEST + 1)  # the declared size may lie
+            table = _read_table(zf, infos)
     except ApkError:
         raise
     except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError,
@@ -107,40 +127,10 @@ def read_manifest(path: Path) -> tuple[bytes, dict]:
     facts = {"entries": len(infos),
              "unsafe_names": [ascii(n)[:120] for n in unsafe[:20]], "unsafe_name_count": len(unsafe),
              "duplicate_names": [ascii(n)[:120] for n in duplicates[:20]]}
-    return data, facts
+    return data, facts, table
 
 
 # -- binary XML -----------------------------------------------------------------
-
-def _string_pool(buf: bytes, start: int, header: int, end: int) -> list[str]:
-    count, _styles, flags, strings_start = struct.unpack_from("<IIII", buf, start + 8)
-    if count > (end - start - header) // 4:
-        raise ApkError("string pool count exceeds its chunk")
-    offsets = struct.unpack_from(f"<{count}I", buf, start + header)
-    base, utf8, out, budget = start + strings_start, flags & UTF8_FLAG, [], 2 * MAX_MANIFEST
-    for off in offsets:
-        p = base + off
-        if utf8:
-            for _ in range(2):  # UTF-16 length (skipped), then UTF-8 byte length
-                n = buf[p]
-                n, p = ((n & 0x7F) << 8 | buf[p + 1], p + 2) if n & 0x80 else (n, p + 1)
-            raw, enc = buf[p:p + n], "utf-8"
-        else:
-            n = struct.unpack_from("<H", buf, p)[0]
-            if n & 0x8000:
-                n, p = (n & 0x7FFF) << 16 | struct.unpack_from("<H", buf, p + 2)[0], p + 4
-            else:
-                p += 2
-            n *= 2
-            raw, enc = buf[p:p + n], "utf-16-le"
-        if p + n > end:
-            raise ApkError("string runs past the string pool")
-        budget -= n  # offsets may all point at one long string: bound the total decoded
-        if budget < 0:
-            raise ApkError("string pool decodes to too much data")
-        out.append(raw.decode(enc, "replace"))
-    return out
-
 
 def _value(dtype: int, data: int, raw: int, s) -> object:
     if dtype == TYPE_STRING:
@@ -197,7 +187,7 @@ def _parse_axml(buf: bytes, warnings: list[str]) -> Element:
         if ctype == RES_STRING_POOL:
             if strings is not None:
                 raise ApkError("more than one string pool")
-            strings = _string_pool(buf, off, header, end)
+            strings = string_pool(buf, off, header, end, 2 * MAX_MANIFEST)
         elif ctype == RES_XML_RESOURCE_MAP:
             resmap = struct.unpack_from(f"<{(csize - header) // 4}I", buf, off + header)
         elif ctype == RES_XML_START_ELEMENT:
@@ -340,9 +330,10 @@ def analyze_manifest(root: Element, warnings: list[str]) -> dict:
 
 def parse_apk(path: Path) -> dict:
     """ZIP facts plus manifest findings and warnings. Raises ApkError if unanalysable."""
-    data, facts = read_manifest(path)
+    data, facts, (table, table_error) = read_manifest(path)
     warnings: list[str] = []
     findings = analyze_manifest(parse_axml(data, warnings), warnings)
+    findings["resources"] = resolve_references(findings, table, table_error, warnings)
     if facts["unsafe_name_count"]:
         warnings.append(f"{facts['unsafe_name_count']} ZIP entries have unsafe names "
                         "(never extracted)")

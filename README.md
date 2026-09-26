@@ -159,7 +159,8 @@ to 512 MiB. It is hashed (SHA-256) and saved as
 never used.
 
 The analysis is local and uses only the standard library. Only
-`AndroidManifest.xml` is decompressed, up to 4 MiB, into memory. Nothing is
+`AndroidManifest.xml` (up to 4 MiB) and `resources.arsc` (up to 64 MiB) are
+decompressed, into memory. Nothing is
 extracted to disk, and no code, native library or resource from the APK is
 loaded or run. The manifest is decoded by a bounds-checked parser for
 Android's binary XML format. The following are refused rather than guessed
@@ -178,6 +179,25 @@ The report covers:
   `dataExtractionRules` values as declared on `<application>`. `null` means not
   declared, so the platform default applies. A resource reference is shown as
   `@0x...` because `resources.arsc` is not resolved.
+
+**Resource references.** If the APK has a `resources.arsc`, each `@0x...`
+value found in the results is looked up in it and recorded under `resources`:
+
+- `resolved`: the package, type and name are given, for example
+  `@0x7f020000 -> @xml/data_extraction_rules`;
+- `unresolved`: the ID isn't in the table (every framework `@0x01...` ID, for
+  example), the table names it inconsistently across configurations, or the
+  table is missing or couldn't be used;
+- `invalid`: the ID itself is malformed (for example, type 0).
+
+Names are only ever read from the table, never guessed. Raw values stay
+unchanged in `flags`, and the CLI shows `@xml/name (@0x...)` or
+`@0x... (unresolved)`.
+
+The table is read in a bounded way (see `analysis/resources.py` for the
+limits). A table that is malformed, oversized or duplicated is marked
+`failed` with a warning, and the rest of the analysis carries on. Resource
+values and the XML files they point to are not read yet.
 
 ZIP entries with unsafe names (for example `..`, absolute paths or control
 characters) are reported and never extracted. An attribute whose name claims
@@ -199,7 +219,7 @@ contents. Exit codes: `0` means analysed, `1` means an error, a `failed` or
 (including a package that isn't in the inventory).
 
 Limitations: only the base APK is acquired (split APKs are not), APK
-signatures are not verified, and resource references are not resolved.
+signatures are not verified, and the XML files that resources point to are not read.
 
 ## Layout
 

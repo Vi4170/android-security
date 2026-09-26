@@ -138,7 +138,7 @@ def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True) -> E
 
     record = {
         "kind": KIND,
-        "schema": 1,
+        "schema": 2,  # 2: adds "resources"
         "target_id": target.target_id,
         "package": package,
         "collected_at": at.astimezone(timezone.utc).isoformat("T", "microseconds"),
@@ -147,7 +147,7 @@ def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True) -> E
         "inventory": {**acquired.inventory, "record": acquired.inventory_record},
         "apk": {"remote_path": acquired.remote_path, **apk, "max_size": MAX_APK_SIZE},
         **{key: findings[key] if findings else None
-           for key in ("zip", "manifest", "permissions", "components", "flags")},
+           for key in ("zip", "manifest", "permissions", "components", "flags", "resources")},
         "warnings": warnings,
         "errors": errors,
         "source": {"tool": "android-security-lab", "version": __version__,
