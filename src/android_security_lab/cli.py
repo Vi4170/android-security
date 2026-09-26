@@ -197,6 +197,31 @@ def _resource(value, refs: dict) -> str:
     return f"{value} ({ref['status']})"
 
 
+def _declared(field: dict) -> str:
+    if field["source"] == "declared":
+        return _plain(field["value"])
+    return f"{_plain(field['value'])} ({field['source']})" if field["value"] else f"({field['source']})"
+
+
+def _print_rules(reference: str, f: dict) -> None:
+    """Declared backup/data-extraction rules, as written in the XML (no verdicts)."""
+    c = f["configuration"]
+    print(f"{c['type']} ({_plain(reference)}, {_plain(f['member'])}): {c['status']}")
+    for s in c["sections"]:
+        attrs = " ".join(f"{_plain(k)}={_plain(v)}" for k, v in sorted(s["attributes"].items()))
+        print(f"  {s['section']}{' ' + attrs if attrs else ''}:")
+        for r in s["rules"]:
+            extra = " ".join(f"{_plain(k)}={_plain(v)}" for k, v in sorted(r["attributes"].items()))
+            print(f"    {r['rule']:<8} domain={_declared(r['domain'])} path={_declared(r['path'])}"
+                  f"{' ' + extra if extra else ''}")
+            for note in r["errors"] + r["warnings"]:
+                print(f"             ! {_plain(note)}")
+        if not s["rules"]:
+            print("    (no rules declared)")
+    for note in c["errors"] + c["warnings"]:
+        print(f"  ! {_plain(note)}")
+
+
 def cmd_apk_analyze(args: argparse.Namespace) -> int:
     acquired = _acquire(args, Operation.APK_ANALYSIS,
                         lambda session: analyze_apk(session, args.package, keep=not args.no_save))
@@ -247,6 +272,10 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
             for f in x["files"] or [{"member": None, "sha256": None}]:
                 print(f"  xml         {_plain(x['reference'])} ({ref})  {x['status']}  "
                       f"member={_plain(f['member'])}  sha256={_plain(f['sha256'])}")
+        for x in (record.get("xml_resources") or {}).values():
+            for f in x["files"]:
+                if f.get("configuration"):
+                    _print_rules(x["reference"], f)
         for warning in record["warnings"]:
             print(f"WARNING: {_plain(warning)}")
         for error in record["errors"]:

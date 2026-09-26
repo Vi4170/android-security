@@ -143,6 +143,16 @@ status and every reference's result). Schema 3 adds `xml_resources`: for each
 reference, its status, errors and files (member, size, SHA-256, format,
 status, root element, element count, warnings and errors).
 
+**Static rule != data access.** `analysis/backup_rules.py` is pure. It
+receives the tree the manifest-analysis module already parsed, recognizes
+`<full-backup-content>` and `<data-extraction-rules>` by root element only,
+and reports each rule as declared (`declared`, `not declared`, or `unknown`
+for an unresolved reference). Its lists are capped: 1,000 rules, 100
+unsupported elements, 16 sections. It never fills in defaults, infers
+behavior or issues a verdict. Evidence schema 4 adds `purpose` and
+`configuration` to each XML file result, and `referenced_by` to each XML
+resource.
+
 **APK analysis != APK execution.** `analysis/manifest.py` reads one bounded
 ZIP member into memory and decodes it with a bounds-checked AXML parser.
 `tests/test_boundaries.py` fails if any module extracts archives,

@@ -21,6 +21,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .backup_rules import interpret, purpose
 from .resources import MAX_TABLE, ApkError, resolve_references, string_pool
 
 MAX_MANIFEST = 4 * 1024 * 1024  # bytes decompressed; real manifests are KBs
@@ -373,7 +374,7 @@ def examine_xml_file(zf: zipfile.ZipFile, infos: list, member: str,
             and not _unsafe_name(member))
     result = {"member": member if safe else ascii(member)[:120], "size": None, "sha256": None,
               "format": None, "status": "malformed", "root": None, "elements": None,
-              "warnings": [], "errors": []}
+              "purpose": None, "configuration": None, "warnings": [], "errors": []}
     if not safe:
         result["errors"].append("unsafe or overlong archive member name; not looked up")
         return result, 0
@@ -395,7 +396,8 @@ def examine_xml_file(zf: zipfile.ZipFile, infos: list, member: str,
     except ApkError as exc:
         result["errors"].append(str(exc))
         return result, len(data)
-    result.update(status="complete", root=root.tag, elements=_count(root))
+    result.update(status="complete", root=root.tag, elements=_count(root),
+                  purpose=purpose(root), configuration=interpret(root))
     return result, len(data)
 
 
@@ -418,7 +420,7 @@ def examine_xml_resources(path: Path, table, references: dict, warnings: list[st
                 by_name.setdefault(info.filename, []).append(info)
             for ref, r in refs:
                 entry = {"reference": r["reference"], "status": "complete", "files": [],
-                         "errors": []}
+                         "referenced_by": [], "errors": []}
                 try:
                     members = table.file_paths(int(ref[3:], 16))
                 except ApkError as exc:
@@ -441,6 +443,32 @@ def examine_xml_resources(path: Path, table, references: dict, warnings: list[st
     return out
 
 
+# Which configuration each <application> attribute refers to (by the file's root element).
+EXPECTED_PURPOSE = {"fullBackupContent": "backup-rules",
+                    "dataExtractionRules": "data-extraction-rules"}
+
+
+def _associate(findings: dict, warnings: list[str]) -> None:
+    """Record which <application> attributes reference each XML resource, warn when a
+    referenced file's structure is not the configuration that attribute expects, and
+    surface configurations that were only partly understood."""
+    xml = findings["xml_resources"]
+    for flag, value in findings["flags"].items():
+        if isinstance(value, str) and value in xml:
+            xml[value]["referenced_by"].append(f"application.{flag}")
+            expected = EXPECTED_PURPOSE.get(flag)
+            for f in xml[value]["files"]:
+                if expected and f["status"] == "complete" and f["purpose"] != expected:
+                    warnings.append(f"{xml[value]['reference']} is referenced by {flag} but "
+                                    f"its <{f['root']}> root is not {expected}; not treated "
+                                    "as one")
+    for ref, entry in xml.items():
+        for f in entry["files"]:
+            if f["configuration"] and f["configuration"]["status"] != "complete":
+                warnings.append(f"{entry['reference']} ({f['member']}): {f['purpose']} "
+                                "only partly understood; see its warnings/errors")
+
+
 def parse_apk(path: Path) -> dict:
     """ZIP facts plus manifest findings and warnings. Raises ApkError if unanalysable."""
     data, facts, (table, table_error) = read_manifest(path)
@@ -450,6 +478,7 @@ def parse_apk(path: Path) -> dict:
                                                              warnings)
     findings["xml_resources"] = examine_xml_resources(
         path, parsed_table, findings["resources"]["references"], warnings)
+    _associate(findings, warnings)
     if facts["unsafe_name_count"]:
         warnings.append(f"{facts['unsafe_name_count']} ZIP entries have unsafe names "
                         "(never extracted)")

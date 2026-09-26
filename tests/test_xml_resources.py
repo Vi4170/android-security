@@ -39,12 +39,15 @@ def patch(data, fmt, offset, *values):
 def test_resolved_xml_resources_are_located_parsed_and_hashed(tmp_path):
     xml, warnings = xml_of(tmp_path, ref_apk())
     assert warnings == []
+    config = xml[DER]["files"][0].pop("configuration")
     assert xml[DER] == {
         "reference": "@xml/data_extraction_rules", "status": "complete", "errors": [],
+        "referenced_by": ["application.dataExtractionRules"],
         "files": [{"member": "res/xml/data_extraction_rules.xml", "size": len(RULES),
                    "sha256": sha(RULES), "format": "binary-xml", "status": "complete",
-                   "root": "data-extraction-rules", "elements": 2, "warnings": [],
-                   "errors": []}]}
+                   "root": "data-extraction-rules", "elements": 2,
+                   "purpose": "data-extraction-rules", "warnings": [], "errors": []}]}
+    assert config["status"] == "complete" and config["sections"][0]["section"] == "cloud-backup"
     assert xml[BAK]["files"][0]["root"] == "full-backup-content"
     assert xml[BAK]["files"][0]["sha256"] == sha(BACKUP)
     assert "@0x7f050000" not in xml  # unresolved references are never looked up
@@ -62,7 +65,8 @@ def test_table_gives_no_file(tmp_path):
     no_string = patch(table(package(0x7F, PKG, TYPES)), "<B", XML_AT + 84 + 8 + 8 + 3, 0x10)
     xml, warnings = xml_of(tmp_path, ref_apk(arsc=no_string))
     assert xml[DER] == {"reference": "@xml/data_extraction_rules", "status": "missing",
-                        "files": [], "errors": ["the resource table gives no file"]}
+                        "files": [], "referenced_by": ["application.dataExtractionRules"],
+                        "errors": ["the resource table gives no file"]}
     assert "(@0x7f020000): missing" in warnings[0]
 
 
@@ -257,7 +261,7 @@ def test_evidence(store, fake):
     ready(store, fake)
     fake.apk = ref_apk()
     a = analyze_apk(apk_session(store), PKG, keep=False)
-    assert a.record["schema"] == 3 and a.record["status"] == "complete"
+    assert a.record["schema"] == 4 and a.record["status"] == "complete"
     assert a.record["xml_resources"][DER]["files"][0]["sha256"] == sha(RULES)
     b = analyze_apk(apk_session(store), PKG, keep=False)
     assert b.sha256 == a.sha256 and b.record == a.record

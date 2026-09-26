@@ -224,8 +224,42 @@ Each resource gets one of these statuses:
 - `unsupported`: not binary XML.
 
 Any status other than `complete` adds a warning. Only the structure is
-recorded (root element and element count). What the XML configures isn't
-interpreted yet.
+recorded (root element and element count) for other files.
+
+**Backup and data-extraction rules.** A parsed file is interpreted only if
+its root element identifies it:
+
+- `<full-backup-content>` becomes `backup-rules`, with one section;
+- `<data-extraction-rules>` becomes `data-extraction-rules`, with its
+  `cloud-backup` and `device-transfer` sections kept separate and in order.
+
+Any other root gets purpose `unknown` and is not interpreted. Each resource
+also lists the `<application>` attributes that reference it. If a file's
+structure doesn't match the attribute that references it, that is reported
+as a warning.
+
+Every `<include>`/`<exclude>` is reported exactly as declared. `domain` and
+`path` each carry a `source`:
+
+- `declared`;
+- `not declared` when the attribute is absent;
+- `unknown` for an unresolved `@0x...` reference, with the raw value kept.
+
+Other attributes (such as `requireFlags`) and section attributes (such as
+`disableIfNoEncryptionCapabilities`) are kept verbatim. The following are
+flagged, never dropped, and make the configuration `partial`:
+
+- a missing or non-string `domain`, or a non-string `path`;
+- an unrecognized domain value or attribute;
+- unexpected nested elements;
+- duplicate rules, or the same domain and path both included and excluded;
+- repeated sections;
+- unsupported elements, which are recorded along with their parent.
+
+Up to 1,000 rules, 100 unsupported elements and 16 sections are recorded;
+anything beyond is counted. No defaults are filled in, and nothing is
+inferred or judged. A rule is a declaration in the APK, not evidence that any
+data is or isn't backed up or accessible.
 
 ZIP entries with unsafe names (for example `..`, absolute paths or control
 characters) are reported and never extracted. An attribute whose name claims
@@ -247,7 +281,7 @@ contents. Exit codes: `0` means analysed, `1` means an error, a `failed` or
 (including a package that isn't in the inventory).
 
 Limitations: only the base APK is acquired (split APKs are not), APK
-signatures are not verified, and referenced XML is parsed but not yet interpreted.
+signatures are not verified, and only backup and data-extraction XML is interpreted (network security config is not yet).
 
 ## Layout
 
