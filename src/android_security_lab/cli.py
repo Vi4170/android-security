@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta
 
-from . import __version__, config, reporting
+from . import __version__, config, integrity, reporting
 from .authorization import (
     MAX_AUTHORIZATION,
     Operation,
@@ -40,6 +40,7 @@ EXIT_ERROR = 1
 EXIT_ADB_ERROR = 1
 EXIT_ADB_NOT_FOUND = 2
 EXIT_DENIED = 3
+EXIT_INTEGRITY = 4
 
 OPERATIONS = ", ".join(op.value for op in Operation)
 INFO_LABELS = {"device": "Device codename", "sdk": "SDK level", "build_id": "Build ID"}
@@ -91,6 +92,15 @@ def cmd_device_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _save(store: TargetStore, evidence, operation: Operation):
+    """Save evidence and chain an EVIDENCE_SAVED record, so a later deletion is detectable."""
+    path = evidence.save(datetime.fromisoformat(evidence.record["collected_at"]))
+    store.record_audit(utcnow(), evidence.target_id, "EVIDENCE_SAVED", "ok",
+                       f"file={path.relative_to(config.data_dir()).as_posix()}; "
+                       f"sha256={evidence.sha256}", operation=operation.value)
+    return path
+
+
 def _acquire(args: argparse.Namespace, operation: Operation, collect):
     """Open a DeviceSession for args.target_id/--serial, run collect(session) and save the
     evidence unless --no-save. Returns (evidence, saved path or None), or an exit code."""
@@ -101,6 +111,7 @@ def _acquire(args: argparse.Namespace, operation: Operation, collect):
             else:
                 session = open_device_session(store, args.target_id, operation)
             evidence = collect(session)
+            saved = None if args.no_save else _save(store, evidence, operation)
     except AuthorizationDenied as exc:
         print(f"DENIED\nreason: {exc.result.reason}", file=sys.stderr)
         if "not connected" in exc.result.reason:
@@ -113,8 +124,6 @@ def _acquire(args: argparse.Namespace, operation: Operation, collect):
     except (AdbError, TargetError, SessionExpired) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    saved = None if args.no_save else evidence.save(
-        datetime.fromisoformat(evidence.record["collected_at"]))
     if args.json:
         print(json.dumps({"sha256": evidence.sha256, "saved": str(saved) if saved else None,
                           "record": evidence.record}, indent=2))
@@ -346,22 +355,68 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
     return EXIT_ERROR if record["status"] in ("failed", "inconsistent") else 0
 
 
+def _summary(exam) -> None:
+    counts = {s: sum(i.status is s for i in exam.items) for s in reporting.Status}
+    print("Evidence: " + (", ".join(f"{n} {s.value}" for s, n in counts.items() if n)
+                          or "none saved for this target"))
+    chain = exam.chain
+    print(f"Audit chain: {chain.status} ({chain.length} chained, {chain.legacy} legacy records); "
+          f"checkpoints: {chain.checkpoint_status}")
+    for problem in exam.problems():
+        print(f"WARNING: {problem}", file=sys.stderr)
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     now = utcnow()
     try:
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
-            target_id, text, items = reporting.generate(store, args.target_id, args.format, now)
-        path = reporting.save(text, target_id, args.format, now, args.output)
+            exam, text = reporting.generate(store, args.target_id, args.format, now)
+        path = reporting.save(text, exam.target.target_id, args.format, now, args.output)
     except (TargetError, reporting.ReportError, sqlite3.Error, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    counts = {s: sum(i.status is s for i in items) for s in reporting.Status}
     print(f"Report written to {path}")
-    print("Evidence: " + (", ".join(f"{n} {s.value}" for s, n in counts.items() if n)
-                          or "none saved for this target"))
-    for i in items:
-        if i.status is not reporting.Status.VERIFIED:
-            print(f"WARNING: {i.file}: {i.status.value}", file=sys.stderr)
+    _summary(exam)
+    return 0
+
+
+def cmd_integrity_verify(args: argparse.Namespace) -> int:
+    try:
+        with TargetStore(args.db or config.targets_db(), readonly=True) as store:
+            exam = reporting.examine(store, args.target_id, args.checkpoint or [])
+    except (TargetError, sqlite3.Error, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    for c in exam.chain.checkpoints:
+        print(f"checkpoint {c.source}: {c.status} ({c.detail})")
+    for i in exam.items:
+        print(f"{i.file}: evidence hash {i.status.value}, audit linkage "
+              f"{exam.linkage(i) or 'none'}"
+              + (f"; {exam.chain.coverage(i.audit)}" if exam.linkage(i) == "CHAIN_VERIFIED" else ""))
+    _summary(exam)
+    problems = exam.problems()
+    print("Result: " + ("integrity problems found" if problems else "no integrity problems found"))
+    return EXIT_INTEGRITY if problems else 0
+
+
+def cmd_integrity_checkpoint(args: argparse.Namespace) -> int:
+    try:
+        with TargetStore(args.db or config.targets_db(), readonly=True) as store:
+            chain = integrity.verify_chain(store, integrity.load_checkpoints())
+        if chain.checkpoint_status == "INVALID":
+            raise ValueError("an existing checkpoint is invalid; no checkpoint written")
+        path = integrity.write_checkpoint(chain, utcnow())
+    except (TargetError, sqlite3.Error, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except ValueError as exc:  # a chain or checkpoint that did not verify is never blessed
+        print(f"error: {exc}", file=sys.stderr)
+        for problem in chain.problems:
+            print(f"WARNING: {problem}", file=sys.stderr)
+        return EXIT_INTEGRITY
+    print(f"Checkpoint written to {path}")
+    print(f"Chain length {chain.length}, head {chain.head}")
+    print("Keep a copy somewhere else to check this machine's log against it later.")
     return 0
 
 
@@ -644,6 +699,33 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--output", help="write to this new file instead (not inside data/evidence)")
     rep.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     rep.set_defaults(func=cmd_report)
+
+    integ = sub.add_parser(
+        "integrity", help="verify the audit hash chain and evidence offline",
+        description="Tamper-evident checks, all offline and read-only: the audit log's hash "
+                    "chain, the checkpoints in data/integrity/, and (for a target) each saved "
+                    "evidence file's hash and audit linkage. Tamper-evident is not "
+                    "tamper-proof: someone controlling this computer can rewrite everything "
+                    "local consistently; a checkpoint copy kept elsewhere can reveal that.")
+    isub = integ.add_subparsers(dest="integrity_command", required=True)
+    iverify = isub.add_parser(
+        "verify", help="verify the chain, checkpoints and a target's evidence",
+        description="Exit codes: 0 no integrity problems (legacy records are reported, not "
+                    "counted as problems), 1 error, 4 integrity problems found.")
+    iverify.add_argument("target_id", help="target ID, e.g. T001")
+    iverify.add_argument("--checkpoint", action="append",
+                         help="also check against this checkpoint file (e.g. a copy kept "
+                              "elsewhere); repeatable")
+    iverify.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    iverify.set_defaults(func=cmd_integrity_verify)
+    icheck = isub.add_parser(
+        "checkpoint", help="record the verified chain head in data/integrity/",
+        description="Write a new checkpoint (chain length, head and a digest of legacy "
+                    "records) to data/integrity/<utc-time>-checkpoint.json. Refused (exit 4) "
+                    "if the chain or an existing checkpoint does not verify: a checkpoint "
+                    "never turns altered records into trusted ones. Never overwrites.")
+    icheck.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    icheck.set_defaults(func=cmd_integrity_checkpoint)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", help=f"target database (default: {config.targets_db()})")

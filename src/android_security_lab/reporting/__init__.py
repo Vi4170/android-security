@@ -1,25 +1,32 @@
 """Offline assessment reports from saved evidence.
 
-    saved evidence -> verify.collect (hash + audit log) -> model.build -> render (static text)
+    saved evidence -> verify.collect (hash + audit log) --+
+    audit log -> integrity.verify_chain (chain + checkpoints) --+--> Examination
+    -> model.build -> render (static text)
 
-Reads data/evidence/<target>/ and the target database (opened read-only by the caller);
-never contacts a device, runs a process or uses the network. The only write is the report
-file itself: exclusive create, never inside the evidence directory, never overwriting.
+Reads data/evidence/<target>/, data/integrity/ and the target database (opened read-only
+by the caller); never contacts a device, runs a process or uses the network. The only
+write is the report file itself: exclusive create, never inside the evidence directory,
+never overwriting.
 """
 
 from __future__ import annotations
 
 import os
+import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import config
-from ..authorization.store import TargetStore
+from .. import config, integrity
+from ..authorization.store import Target, TargetStore
+from ..integrity import CHAIN_VERIFIED, LEGACY_UNCHAINED, ChainResult
 from .model import build
 from .render import RENDERERS, SUFFIXES
-from .verify import Item, Status, collect
+from .verify import MAX_AUDIT_ENTRIES, Item, Status, collect
 
 FORMATS = tuple(RENDERERS)
+SAVED_RE = re.compile(r"file=(\S+); sha256=([0-9a-f]{64})")
 _BINARY = getattr(os, "O_BINARY", 0)
 
 
@@ -27,13 +34,62 @@ class ReportError(ValueError):
     """The report cannot be written where asked."""
 
 
-def generate(store: TargetStore, target_ref: str, fmt: str = "markdown",
-             now: datetime | None = None) -> tuple[str, str, list[Item]]:
-    """(target ID, report text, evidence items). Same evidence and `now` -> same text."""
+@dataclass
+class Examination:
+    """Everything the integrity checks found for one target."""
+    target: Target
+    items: list[Item]
+    chain: ChainResult
+    saved: list[str]  # EVIDENCE_SAVED records whose file is missing or now differs
+
+    def linkage(self, item: Item) -> str | None:
+        """The audit-chain status of the entry that recorded this evidence's hash."""
+        return self.chain.linkage(item.audit) if item.audit else None
+
+    def problems(self) -> list[str]:
+        """Everything short of fully verified; legacy (pre-chain) entries are not problems."""
+        chain = self.chain  # its problems include checkpoint mismatches
+        more = chain.problem_count - len(chain.problems)
+        out = chain.problems + ([f"... and {more} more audit chain problems"] if more else [])
+        out += [f"checkpoint {c.source}: INVALID ({c.detail})" for c in chain.checkpoints
+                if c.status == "INVALID"]
+        for i in self.items:
+            if i.status is not Status.VERIFIED:
+                out.append(f"{i.file}: evidence hash {i.status.value}")
+            elif self.linkage(i) not in (CHAIN_VERIFIED, LEGACY_UNCHAINED):
+                out.append(f"{i.file}: audit linkage {self.linkage(i)}")
+        return out + self.saved
+
+
+def _saved(items: list[Item], audit: list[dict]) -> list[str]:
+    files = {i.file: i for i in items}
+    out = []
+    for e in audit:
+        m = SAVED_RE.fullmatch(e["reason"] or "") if e["action"] == "EVIDENCE_SAVED" else None
+        if not m:
+            continue
+        item = files.get(m[1])
+        if item is None:
+            out.append(f"{m[1]}: recorded as saved (sha256={m[2]}) but not found")
+        elif item.computed_sha256 != m[2]:
+            out.append(f"{m[1]}: recorded as saved with sha256={m[2]}, but its record now "
+                       f"hashes to {item.computed_sha256}")
+    return out
+
+
+def examine(store: TargetStore, target_ref: str, checkpoints: list[str] = ()) -> Examination:
     target = store.recorded(target_ref)
-    now = now or datetime.now(timezone.utc)
-    items = collect(target.target_id, store.audit_entries(target.target_id, limit=None))
-    return target.target_id, RENDERERS[fmt](build(target, items, now)), items
+    chain = integrity.verify_chain(store, integrity.load_checkpoints(checkpoints))
+    audit = store.audit_entries(target.target_id, limit=MAX_AUDIT_ENTRIES)
+    items = collect(target.target_id, audit)
+    return Examination(target, items, chain, _saved(items, audit))
+
+
+def generate(store: TargetStore, target_ref: str, fmt: str = "markdown",
+             now: datetime | None = None) -> tuple[Examination, str]:
+    """(examination, report text). Same evidence, audit log and `now` -> same text."""
+    exam = examine(store, target_ref)
+    return exam, RENDERERS[fmt](build(exam, now or datetime.now(timezone.utc)))
 
 
 def save(text: str, target_id: str, fmt: str, now: datetime, output: str | None = None) -> Path:
@@ -54,4 +110,5 @@ def save(text: str, target_id: str, fmt: str, now: datetime, output: str | None 
     return path
 
 
-__all__ = ["FORMATS", "Item", "ReportError", "Status", "generate", "save"]
+__all__ = ["FORMATS", "Examination", "Item", "ReportError", "Status", "examine", "generate",
+           "save"]

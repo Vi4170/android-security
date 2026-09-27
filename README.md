@@ -385,15 +385,112 @@ Content-Security-Policy allows only its own inline stylesheet (pinned by hash).
 Exit codes: `0` means written (`WARNING` lines name any evidence that isn't
 verified), and `1` means an error.
 
+The report also shows each item's **audit linkage** (see below) as a
+separate property. `VERIFIED` evidence whose audit entry is in a broken chain
+is shown as `VERIFIED` + `CHAIN_BROKEN`, never as fully verified.
+
 Limitations:
 
-- The audit log is append-only against UPDATE and DELETE, but anyone who can
-  write to the database can add rows. `VERIFIED` means the evidence matches
-  the local log, which is not an external signature.
+- `VERIFIED` means the evidence matches the local audit log, which is not an
+  external signature. See "Tamper-evident integrity" for what the chain adds.
 - Only the current evidence schemas are rendered (device-info 1, packages 1,
   apk-analysis 5). Older files are verified and listed, but not rendered.
 - Markdown viewers may auto-link URLs or e-mail addresses that appear in
   evidence text.
+
+### Tamper-evident integrity
+
+```sh
+python -m android_security_lab integrity verify T001
+python -m android_security_lab integrity checkpoint        # then copy the file somewhere else
+python -m android_security_lab integrity verify T001 --checkpoint E:\copies\20260927T...-checkpoint.json
+```
+
+This is **tamper-evident, not tamper-proof**. It makes unauthorized changes
+to the local records detectable. It does not make them impossible, and it
+proves nothing against someone who controls this computer.
+
+**Hash chain.** Every audit record written from schema v3 on is chained. For
+the record at position `n`:
+
+    record_hash = SHA-256(canonical_json({"chain": 1, "seq": n, "previous_hash": h(n-1),
+                  "record": {timestamp, target_ref, action, operation, result, reason}}))
+    h(0) = GENESIS = SHA-256("android-security-lab/audit-chain/v1/genesis")
+
+`canonical_json` is the evidence canonicalization (sorted keys, no
+whitespace, ASCII escapes). The stored field text is hashed exactly. SQLite
+row IDs are only used for ordering and are never hashed. A unique index
+refuses a duplicate chain position.
+
+**Checks.** `integrity verify` (and every `report`) walks the whole log once
+and reports one of four statuses:
+
+- `CHAIN_VERIFIED`;
+- `CHAIN_BROKEN`: a record, its position or its previous hash was changed, a
+  record was deleted, inserted, duplicated or reordered, an unchained record
+  appears after the chain started, or a checkpoint disagrees;
+- `LEGACY_UNCHAINED`: only records written before the chain existed;
+- `UNVERIFIABLE`: more than 100,000 records.
+
+Fields are read at most 4,096 characters at a time. Nothing is ever repaired
+or rewritten. A broken chain stays broken, and new records keep chaining
+after it.
+
+**Evidence linkage.** A report and `integrity verify` show two separate
+properties for each evidence file:
+
+- the **evidence hash** (`VERIFIED`, `HASH MISMATCH`, `MISSING AUDIT RECORD`
+  or `UNVERIFIABLE`);
+- the **audit linkage** of the audit entry that recorded it (`CHAIN_VERIFIED`,
+  `CHAIN_BROKEN`, `LEGACY_UNCHAINED` or `UNVERIFIABLE`), together with whether
+  a checkpoint covers that entry.
+
+Saving evidence through the CLI also chains an `EVIDENCE_SAVED` record (the
+file and its SHA-256). A saved file that later disappears, or is replaced by
+another file, is reported.
+
+**Legacy records.** Upgrading to schema v3 adds the chain columns and leaves
+existing records exactly as they were. They are never back-filled, and they
+stay `LEGACY_UNCHAINED`, which means they match the local database only.
+They must all come before the first chained record.
+
+**Checkpoints.** `integrity checkpoint` writes
+`data/integrity/<utc-time>-checkpoint.json` and never overwrites. The
+checkpoint holds its format and version, the genesis value, the chain length
+and head, the number of legacy records and a digest of them, and its creation
+time, all sealed with `checkpoint_sha256`.
+
+It is kept beside `data/evidence/` and `data/reports/`, not inside either,
+so replacing evidence doesn't replace the reference. Every checkpoint must
+still match the chain up to its own length, so a stale checkpoint still
+checks everything it covers. A checkpoint is refused if the chain or an
+existing checkpoint doesn't verify, so altered records are never blessed.
+Exit codes: `0` means no integrity problems (legacy records are reported, but
+not counted as problems), `1` means an error, and `4` means integrity
+problems were found.
+
+What this detects:
+
+- evidence that was edited, replaced or deleted;
+- audit records that were edited, deleted, inserted, reordered or
+  duplicated;
+- an evidence file paired with the wrong audit entry;
+- relative to a checkpoint, records deleted from the end of the log, a log
+  rebuilt from scratch, or legacy records changed.
+
+What it does **not** protect against:
+
+- **Appended records.** The chain has no secret key, so anyone who can write
+  the database can append new, correctly chained records. The report marks
+  entries appended after the newest checkpoint as "not covered by any
+  checkpoint".
+- **A fully compromised machine.** Someone who controls this computer can
+  rewrite the database, the evidence and the local checkpoints together.
+- **Rollback.** Replacing everything with an older state that is fully
+  consistent goes unnoticed.
+
+Only a checkpoint copy kept somewhere else (`--checkpoint FILE`) can reveal
+the last two. A local checkpoint is not an external trust anchor.
 
 ## Layout
 

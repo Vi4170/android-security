@@ -428,7 +428,9 @@ def test_cli_package_list(cli_env, capsys, isolated_data_dir):
     assert len(saved) == 1 and load(saved[0]).verify()
     assert load(saved[0]).sha256 in out
     with TargetStore(cli_env) as s:
-        assert s.audit_entries()[-1]["reason"].startswith(f"sha256={load(saved[0]).sha256}")
+        collected, stored = s.audit_entries()[-2:]
+        assert collected["reason"].startswith(f"sha256={load(saved[0]).sha256}")
+        assert stored["action"] == "EVIDENCE_SAVED" and saved[0].name in stored["reason"]
 
 
 def test_cli_package_list_json_no_save(cli_env, capsys, isolated_data_dir):

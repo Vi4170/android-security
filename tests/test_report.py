@@ -117,7 +117,8 @@ def apk(db, fake, data, pkg=PKG, offset=T_APK):
 
 def generate(db, fmt="markdown", now=REPORT_AT):
     with TargetStore(db, readonly=True) as store:
-        return reporting.generate(store, "T001", fmt, now)
+        exam, text = reporting.generate(store, "T001", fmt, now)
+    return exam.target.target_id, text, exam.items
 
 
 def text(db, fmt="html"):
@@ -342,7 +343,8 @@ def test_multiple_apk_analyses(db, fake, monkeypatch, isolated_data_dir):
     other = apk(db, fake, OTHER_APK, pkg=OTHER, offset=T_APK2 + timedelta(seconds=1))
     target_id, md, found = generate(db)
     assert len(found) == 4 and all(i.status is Status.VERIFIED for i in found)
-    heads = [line for line in md.splitlines() if line.startswith("### ")]
+    heads = [line for line in md.split("## APK Analyses")[1].splitlines()
+             if line.startswith("### ")]
     assert heads == [f"### {render.md(PKG)}", f"### {render.md(OTHER)}"]
     assert newest.sha256 in md and other.sha256 in md
     assert md.count(first.sha256) == 1  # only in the integrity table

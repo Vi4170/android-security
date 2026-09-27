@@ -28,7 +28,9 @@ from pathlib import Path
 
 from .. import config
 from ..evidence import canonical_json
+from ..integrity import MAX_AUDIT_ROWS
 
+MAX_AUDIT_ENTRIES = MAX_AUDIT_ROWS  # per target, for linkage
 MAX_EVIDENCE = 64 * 1024 * 1024  # bytes per evidence file; real ones are KBs to a few MBs
 NAME_RE = re.compile(r"(\d{8}T\d{12}Z)-(device-info|packages|apk-analysis)\.json")
 SHA_RE = re.compile(r"(?:^|; )sha256=([0-9a-f]{64})(?=;|$)")
@@ -56,7 +58,7 @@ class Item:
     collected_at: str | None = None
     sha256: str | None = None  # as stored in the file
     computed_sha256: str | None = None
-    audit: dict | None = None  # {"timestamp", "action", "result"} of the matching entry
+    audit: dict | None = None  # the matching audit entry: time, action, result, chain values
     record: dict | None = None  # set only if this report version can render it
 
 
@@ -86,7 +88,8 @@ def _stamp(collected_at) -> str | None:
 
 
 def _audit(entry: dict) -> dict:
-    return {k: entry[k] for k in ("timestamp", "action", "result")}
+    return {k: entry.get(k) for k in ("id", "timestamp", "action", "result", "chain_seq",
+                                       "record_hash")}
 
 
 def examine(path: Path, target_id: str, audit: list[dict]) -> Item:

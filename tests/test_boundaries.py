@@ -38,12 +38,13 @@ def test_apk_contents_are_never_executed_loaded_or_extracted():
         assert not re.search(r"\.(extract|extractall)\(", text), f
 
 
-def test_reporting_reads_saved_evidence_only():
-    """Reports never reach a device: no adb, session, acquisition or device module."""
+def test_reporting_and_integrity_read_saved_evidence_only():
+    """Reports and integrity checks never reach a device: no adb, session, acquisition,
+    device, process or network module."""
     forbidden = ("..device", "..acquisition", "..authorization.session",
                  "..authorization.gate", "subprocess", "socket")
     for f, text in sources().items():
-        if f.startswith("reporting/"):
+        if f.startswith(("reporting/", "integrity/")):
             modules = [a or b for a, b in re.findall(
                 r"^\s*(?:from\s+(\S+)\s+import|import\s+(\S+))", text, re.M)]
             assert not [m for m in modules if m.startswith(forbidden)], f

@@ -11,6 +11,7 @@ All code lives under `src/android_security_lab/`. Each package has one job.
 | `evidence`      | Evidence records: canonical JSON, SHA-256, local JSON files   | partial     |
 | `analysis`      | Offline static analysis (APK manifest, resource-table names)  | partial     |
 | `reporting`     | Offline reports from saved, re-verified evidence (MD/HTML)    | implemented |
+| `integrity`     | Audit hash chain, checkpoints, offline verification           | implemented |
 | `cli.py`        | argparse front end (`python -m android_security_lab ...`)     | implemented |
 
 ## Principles
@@ -191,6 +192,38 @@ and `TargetStore.recorded()` reads a target without applying a due expiry.
 `tests/test_boundaries.py` fails if `reporting/` imports a device,
 acquisition, session or gate module, `subprocess` or `socket`. The output is
 deterministic for the same evidence and report time.
+
+**Matches the local database != cryptographically chained.** `integrity/` is
+pure and offline. `TargetStore.record_audit()` appends every audit record to
+a SHA-256 hash chain (schema v3 adds the columns `chain_seq`, `prev_hash` and
+`record_hash`, with a unique index on `chain_seq`). It reads the last chained
+row and inserts the new one in the same `BEGIN IMMEDIATE` transaction.
+
+`integrity.verify_chain()` walks the log once. It is bounded by row count and
+field length, never writes, and never repairs anything. It returns
+`CHAIN_VERIFIED`, `CHAIN_BROKEN`, `LEGACY_UNCHAINED` or `UNVERIFIABLE`, and
+checks every checkpoint in `data/integrity/` (or given explicitly) as a
+prefix of the chain.
+
+Rows from before schema v3 keep NULL chain values, are never back-filled, and
+must come before the first chained row. `reporting.examine()` combines the
+evidence-hash status (Stage 7) with the audit linkage of the matching entry
+and with the `EVIDENCE_SAVED` records. It keeps them as separate properties
+all the way to the rendered report.
+
+Threat model:
+
+- **Detected:** edits, deletions, insertions, reordering or duplication of
+  audit records; edited, replaced or deleted evidence; wrong evidence-to-audit
+  pairing; and, relative to a checkpoint, truncation, a rebuilt log, or
+  changed legacy records.
+- **Not detected:** correctly chained records appended by someone with write
+  access (there is no key, so signing is future work); a machine controlled
+  by the attacker; and rollback to an older consistent state, except against
+  a checkpoint copy kept elsewhere.
+
+`scripts/push_state.py` classifies whether a commit can be pushed as a plain
+fast-forward. It never fetches or pushes.
 
 Device output is untrusted: values that are multi-line, contain control
 characters, or are longer than 256 characters are recorded as `malformed`

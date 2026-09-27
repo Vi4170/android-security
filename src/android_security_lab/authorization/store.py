@@ -26,6 +26,8 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 
+from ..integrity import FIELDS, GENESIS, HASH_RE, record_hash
+
 MAX_AUTHORIZATION = timedelta(days=365)
 SERIAL_RE = re.compile(r"[A-Za-z0-9._:\-]{1,64}")
 TARGET_ID_RE = re.compile(r"[Tt](\d{1,9})")
@@ -226,6 +228,13 @@ MIGRATIONS = [
     ALTER TABLE targets ADD COLUMN device_model TEXT NOT NULL DEFAULT '';
     ALTER TABLE targets ADD COLUMN device_product TEXT NOT NULL DEFAULT '';
     """,
+    # v3: hash chain (see integrity/). Existing rows keep NULLs: legacy, never back-filled.
+    """
+    ALTER TABLE audit_log ADD COLUMN chain_seq INTEGER;
+    ALTER TABLE audit_log ADD COLUMN prev_hash TEXT;
+    ALTER TABLE audit_log ADD COLUMN record_hash TEXT;
+    CREATE UNIQUE INDEX audit_log_chain_seq ON audit_log(chain_seq);
+    """,
 ]
 
 
@@ -293,11 +302,29 @@ class TargetStore:
 
     def record_audit(self, now: datetime, target_ref: str, action: str, result: str,
                      reason: str, operation: str | None = None) -> None:
+        """Append one record to the hash chain (in the caller's transaction, or its own)."""
+        record = {"timestamp": _ts(now), "target_ref": _safe(target_ref), "action": action,
+                  "operation": _safe(operation) if operation else None, "result": result,
+                  "reason": _safe(reason, 1000)}
+        if self.conn.in_transaction:
+            self._append_audit(record)
+        else:
+            with self._tx():
+                self._append_audit(record)
+
+    def _append_audit(self, record: dict) -> None:
+        last = self.conn.execute(
+            "SELECT chain_seq, record_hash FROM audit_log WHERE record_hash IS NOT NULL"
+            " ORDER BY id DESC LIMIT 1").fetchone()
+        if last and (type(last[0]) is not int or not isinstance(last[1], str)
+                     or not HASH_RE.fullmatch(last[1])):  # tampered head: fail closed, clearly
+            raise TargetError("the audit chain's newest record is malformed; nothing was "
+                              "recorded (see `integrity verify`)")
+        seq, prev = (last[0] + 1, last[1]) if last else (1, GENESIS)
         self.conn.execute(
-            "INSERT INTO audit_log (timestamp, target_ref, action, operation, result, reason)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (_ts(now), _safe(target_ref), action, _safe(operation) if operation else None,
-             result, _safe(reason, 1000)),
+            "INSERT INTO audit_log (timestamp, target_ref, action, operation, result, reason,"
+            " chain_seq, prev_hash, record_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*(record[k] for k in FIELDS), seq, prev, record_hash(seq, prev, record)),
         )
 
     def has_audit(self, target_ref: str, action: str, reason_prefix: str) -> bool:

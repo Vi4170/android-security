@@ -15,7 +15,21 @@ from datetime import datetime, timezone
 from .. import __version__
 from ..analysis.manifest import FLAGS
 from ..authorization.store import Target
+from ..integrity import CHAIN_BROKEN, CHAIN_VERIFIED, LEGACY_UNCHAINED, UNVERIFIABLE
 from .verify import Item, Status
+
+# Evidence hash (does the file match the hash its audit entry recorded?) and audit linkage
+# (is that audit entry part of an intact hash chain?) are separate properties.
+HASH_TEXT = {Status.VERIFIED: "Evidence hash verified against its recorded audit entry."}
+LINKAGE_TEXT = {
+    CHAIN_VERIFIED: "The audit chain containing that entry is intact.",
+    CHAIN_BROKEN: "The audit chain containing that entry is broken, so this evidence should "
+                  "not be treated as chain-verified.",
+    LEGACY_UNCHAINED: "That entry was written before the audit chain existed: it matches the "
+                      "local database only and is not chain-verified.",
+    UNVERIFIABLE: "The audit chain could not be verified.",
+    None: "No audit entry records this evidence's hash, so there is no audit linkage.",
+}
 
 
 @dataclass
@@ -116,29 +130,38 @@ def table(headers: list[str], rows: list[list[str]], empty: str) -> Table | Para
 
 def audit_text(item: Item) -> str:
     a = item.audit
-    return f"{a['timestamp']} {a['action']} (result {a['result']})" if a else "none found"
+    if not a:
+        return "none found"
+    where = f", chain position {a['chain_seq']}" if a.get("chain_seq") is not None else ""
+    return f"{a['timestamp']} {a['action']} (result {a['result']}{where})"
 
 
-def provenance(item: Item) -> list:
+def provenance(item: Item, exam) -> list:
+    linkage = exam.linkage(item)
     blocks = [Fields([
         ("Source evidence", f"{KIND_TITLES[item.kind]} ({item.kind}, schema {show(item.schema)})"),
         ("Evidence file", item.file),
         ("Collected at", item.collected_at or "not recorded"),
         ("SHA-256", item.sha256),
         ("Audit record", audit_text(item)),
-        ("Verification", item.status.value)])]
+        ("Evidence hash", item.status.value),
+        ("Audit linkage", linkage or "none"),
+        ("Checkpoint coverage", exam.chain.coverage(item.audit) if item.audit else "-")])]
     if item.status is not Status.VERIFIED:
         blocks.append(Notice(f"{item.status.value}: {item.detail}. The facts below are shown "
                              "exactly as this file records them, but they are NOT verified."))
+    explained = f"{HASH_TEXT.get(item.status, '')} {LINKAGE_TEXT[linkage]}".strip()
+    blocks.append(Notice(explained) if linkage in (CHAIN_BROKEN, UNVERIFIABLE)
+                  else Para(explained))
     return blocks
 
 
-def guarded(section: Section, item: Item, build) -> None:
+def guarded(section: Section, item: Item, exam, build) -> None:
     """build(section, record); evidence of an unexpected shape is reported, not guessed at."""
     try:
         build(section, item.record)
     except (KeyError, TypeError, AttributeError, ValueError, IndexError) as exc:
-        section.blocks = provenance(item) + [Notice(
+        section.blocks = provenance(item, exam) + [Notice(
             f"This evidence could not be rendered: its content does not have the expected "
             f"structure ({type(exc).__name__}). See Evidence Integrity.")]
         section.sections = []
@@ -173,24 +196,76 @@ def target_section(target: Target, now: datetime) -> Section:
     return s
 
 
-def integrity_section(items: list[Item], used: set[str]) -> Section:
+def integrity_section(exam, used: set[str]) -> Section:
+    items = exam.items
     s = Section("Evidence Integrity")
-    s.add(Para("Each file's record is canonicalized as when it was created (sorted keys, "
-               "no whitespace, ASCII escapes), hashed with SHA-256, and compared with the hash "
-               "stored in the file and the hash recorded in the append-only audit log."))
+    s.add(Para("Two separate properties are checked. Evidence hash: each file's record is "
+               "canonicalized as when it was created (sorted keys, no whitespace, ASCII "
+               "escapes), hashed with SHA-256, and compared with the hash stored in the file "
+               "and the hash an audit entry recorded. Audit linkage: whether that audit entry "
+               "is part of an intact hash chain over the whole audit log."))
     rows = []
     for i in items:
         state = ("rendered" if i.file in used else "superseded by newer evidence"
                  if i.record is not None else "not rendered")
         rows.append([i.file, i.kind or "-", opt(i.schema, "-"), i.collected_at or "-",
-                     i.sha256 or "-", audit_text(i), i.status.value, state])
+                     i.sha256 or "-", audit_text(i), i.status.value,
+                     exam.linkage(i) or "none", state])
     s.add(table(["Evidence file", "Type", "Schema", "Collected at", "SHA-256 (stored)",
-                 "Audit record", "Verification", "In this report"], rows,
+                 "Audit record", "Evidence hash", "Audit linkage", "In this report"], rows,
                 "No evidence files exist for this target."))
     details = [f"{i.file}: {i.status.value} — {i.detail}" for i in items
                if i.status is not Status.VERIFIED or i.record is None]
     if details:
         s.add(Para("Items that are not verified or not rendered:"), Bullets(details))
+    if exam.saved:
+        s.add(Notice("The audit log records evidence files as saved that are now missing or "
+                     "different:"), Bullets(exam.saved))
+    s.sections.append(chain_section(exam.chain))
+    return s
+
+
+CHAIN_TEXT = {
+    CHAIN_VERIFIED: "Every chained audit record matches its hash and follows the record "
+                    "before it, and no checkpoint disagrees with the chain.",
+    CHAIN_BROKEN: "The audit chain is broken: the problems below were found. Records are "
+                  "reported as they are; nothing was repaired.",
+    LEGACY_UNCHAINED: "The audit log only holds records written before the audit chain "
+                      "existed; they match the local database only.",
+    UNVERIFIABLE: "The audit chain could not be verified.",
+}
+CHECKPOINT_TEXT = {
+    "NONE": "No checkpoint exists, so records removed from the end of the audit log, or a "
+            "rebuilt log, would not be noticed. Create one with `integrity checkpoint`.",
+    "MATCHED": "Every checkpoint agrees with the current audit chain.",
+    "MISMATCH": "At least one checkpoint does not agree with the current audit log.",
+    "INVALID": "At least one checkpoint file could not be read or its own hash does not match.",
+}
+
+
+def chain_section(chain) -> Section:
+    s = Section("Audit Chain")
+    s.add(Fields([("Audit chain", chain.status), ("Chained records", str(chain.length)),
+                  ("Legacy (unchained) records", str(chain.legacy)),
+                  ("Chain head", chain.head), ("Checkpoints", chain.checkpoint_status)]),
+          Para(CHAIN_TEXT[chain.status]), Para(CHECKPOINT_TEXT[chain.checkpoint_status]))
+    if chain.problems:
+        more = chain.problem_count - len(chain.problems)
+        s.add(Bullets(chain.problems + ([f"... and {more} more"] if more else [])))
+    if chain.checkpoints:
+        s.add(Table(["Checkpoint", "Status", "Chain length", "Created at", "Detail"],
+                    [[c.source, c.status, opt(c.length, "-"), c.created_at or "-", c.detail]
+                     for c in chain.checkpoints]))
+    s.add(Para("The chain and its checkpoints are tamper-evident, not tamper-proof. "
+               "CHAIN_VERIFIED means consistent with the local hash chain and checkpoints; it "
+               "is not a digital signature. The chain uses no secret key, so anyone able to "
+               "write the database can append new, correctly chained records: a checkpoint "
+               "fixes only the records it covers, and records appended after the newest "
+               "checkpoint are chain-verified but not checkpoint-covered. A checkpoint stored on "
+               "this computer can reveal "
+               "changes that are inconsistent with it, but cannot show that the checkpoint "
+               "itself was not replaced by someone with control of this computer. A copy kept "
+               "elsewhere can be checked with `integrity verify --checkpoint FILE`."))
     return s
 
 
@@ -485,7 +560,9 @@ def _newest(items: list[Item], kind: str) -> Item | None:
     return found[-1] if found else None  # items are in file-name (collection time) order
 
 
-def build(target: Target, items: list[Item], now: datetime) -> Report:
+def build(exam, now: datetime) -> Report:
+    """The report for an Examination (see reporting.examine)."""
+    target, items = exam.target, exam.items
     now = now.astimezone(timezone.utc)
     tid = target.target_id
     device, inventory = _newest(items, "device-info"), _newest(items, "packages")
@@ -495,12 +572,17 @@ def build(target: Target, items: list[Item], now: datetime) -> Report:
             apks[show(i.record.get("package"))] = i  # later (newer) files replace earlier
     used = {i.file for i in [device, inventory, *apks.values()] if i}
 
-    counts = {s: sum(i.status is s for i in items) for s in Status}
+    hashes = {s: sum(i.status is s for i in items) for s in Status}
+    links = [exam.linkage(i) for i in items if i.audit]
     info = Section("Report Information").add(
         Fields([("Target ID", tid),
                 ("Report generated at", now.isoformat("T", "microseconds")),
                 ("Generated by", f"android-security-lab {__version__}"),
-                ("Evidence verification", ", ".join(f"{n} {s.value}" for s, n in counts.items()))]),
+                ("Evidence hashes", ", ".join(f"{n} {s.value}" for s, n in hashes.items())),
+                ("Audit linkage", ", ".join(f"{links.count(s)} {s}" for s in (
+                    CHAIN_VERIFIED, CHAIN_BROKEN, LEGACY_UNCHAINED, UNVERIFIABLE))),
+                ("Audit chain", f"{exam.chain.status}; checkpoints: "
+                                f"{exam.chain.checkpoint_status}")]),
         Para("Report generation time is when this document was produced. Each evidence item "
              "lists its own collection time."),
         Table(["Evidence type", "Files", "Rendered"],
@@ -509,23 +591,25 @@ def build(target: Target, items: list[Item], now: datetime) -> Report:
                for kind in KIND_TITLES]),
         Para("This report restates observations recorded in saved local evidence. It makes "
              "no assessments and assigns no scores or rankings. Generating it read saved "
-             "files and the target database only; no device was contacted."))
+             "files, checkpoints and the target database only; no device was contacted."))
 
     dev = Section("Device Information")
     if device:
-        dev.add(*provenance(device))
-        guarded(dev, device, device_section)
+        dev.add(*provenance(device, exam))
+        guarded(dev, device, exam, device_section)
     else:
         not_available(dev, items, "device-info", tid)
 
     pkg = Section("Package Inventory")
     if inventory:
-        hashes = {name: show(i.record["apk"]["sha256"]) for name, i in apks.items()
-                  if i.status is Status.VERIFIED and isinstance(i.record.get("inventory"), dict)
-                  and i.record["inventory"].get("sha256") == inventory.sha256
-                  and isinstance(i.record.get("apk"), dict) and i.record["apk"].get("sha256")}
-        pkg.add(*provenance(inventory))
-        guarded(pkg, inventory, lambda s, r: packages_section(s, r, hashes))
+        apk_hashes = {
+            name: show(i.record["apk"]["sha256"]) for name, i in apks.items()
+            if i.status is Status.VERIFIED and exam.linkage(i) in (CHAIN_VERIFIED, LEGACY_UNCHAINED)
+            and isinstance(i.record.get("inventory"), dict)
+            and i.record["inventory"].get("sha256") == inventory.sha256
+            and isinstance(i.record.get("apk"), dict) and i.record["apk"].get("sha256")}
+        pkg.add(*provenance(inventory, exam))
+        guarded(pkg, inventory, exam, lambda s, r: packages_section(s, r, apk_hashes))
     else:
         not_available(pkg, items, "packages", tid)
 
@@ -534,11 +618,11 @@ def build(target: Target, items: list[Item], now: datetime) -> Report:
         analyses.add(Para(f"{len(apks)} package(s); the newest analysis of each is shown."))
         for name, item in sorted(apks.items()):
             s = analyses.sub(name)
-            s.add(*provenance(item))
-            guarded(s, item, apk_section)
+            s.add(*provenance(item, exam))
+            guarded(s, item, exam, apk_section)
     else:
         not_available(analyses, items, "apk-analysis", tid)
 
     return Report(f"Android Security Assessment Report — {tid}",
-                  [info, target_section(target, now), integrity_section(items, used), dev, pkg,
+                  [info, target_section(target, now), integrity_section(exam, used), dev, pkg,
                    analyses])
