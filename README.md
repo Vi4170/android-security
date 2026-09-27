@@ -10,7 +10,8 @@ It discovers devices through `adb devices -l`, keeps a local register of
 enrolled targets with their authorization, scope and an audit log, and
 collects read-only device information (build and identity properties), a
 read-only package inventory, and offline static analysis of one inventoried
-package's APK from authorized targets as hashed evidence. There is no exploitation, credential
+package's APK from authorized targets as hashed evidence, and writes offline
+Markdown/HTML reports from that saved evidence. There is no exploitation, credential
 extraction, persistence, stealth, or arbitrary command execution. Any
 intrusive operation added later must require explicit user confirmation.
 
@@ -324,6 +325,75 @@ contents. Exit codes: `0` means analysed, `1` means an error, a `failed` or
 
 Limitations: only the base APK is acquired (split APKs are not), APK
 signatures are not verified, and only backup, data-extraction and network security configuration XML is interpreted.
+
+### Offline reports
+
+```sh
+python -m android_security_lab report T001                    # Markdown (the default)
+python -m android_security_lab report T001 --format html
+python -m android_security_lab report T001 --format html --output report.html
+```
+
+A report is built only from the target's saved evidence and the target
+database. No device, adb, process or network is used. The database is opened
+read-only, so generating a report changes nothing, not even a due expiry. The
+report is written to `data/reports/<target>/<utc-time>-report.md` (or `.html`),
+or to the new file given with `--output`. A report never overwrites an
+existing file and is never written inside `data/evidence/`.
+
+Every `*.json` file in `data/evidence/<target>/` is checked first. Its record
+is canonicalized exactly as when it was saved and hashed with SHA-256, and the
+result is compared with the hash stored in the file and with the hash that the
+append-only audit log recorded when the evidence was collected:
+
+- `VERIFIED`: the file and the audit log agree;
+- `HASH MISMATCH`: the record was changed, or the audit entry made at its
+  collection time records a different hash;
+- `MISSING AUDIT RECORD`: the hashes agree, but the audit log never recorded
+  this one;
+- `UNVERIFIABLE`: the file is unreadable or malformed, it belongs to another
+  target, its kind doesn't match its name, or it was renamed away from its
+  collection time. Such a file is listed but not rendered.
+
+Evidence that failed verification is still shown, under a notice saying that
+it is not verified. It is never dropped silently or rewritten.
+
+The report contains:
+
+- report information (generation time, evidence coverage, verification
+  counts);
+- the target (identity binding, recorded authorization status and scope);
+- a table of every evidence file with its type, schema, collection time,
+  SHA-256, audit record, status, and whether it was rendered;
+- the device information;
+- the package inventory;
+- for each analyzed package, its newest APK analysis: the manifest,
+  resources and XML resources, backup rules, data-extraction rules (with
+  cloud-backup and device-transfer kept separate), and the network security
+  configuration.
+
+Each section names its source evidence file, collection time, SHA-256 and
+verification status. Values are copied as recorded, keeping `declared`,
+`not_declared` and `unknown`. Evidence that doesn't exist is reported as
+"Not available". Nothing is judged, scored or ranked, and the report never
+calls anything vulnerable or secure.
+
+Evidence text is untrusted. Non-printable characters are shown in escaped
+form, Markdown special characters are backslash-escaped, and HTML is
+`html.escape`d. The HTML has no scripts and loads nothing external, and its
+Content-Security-Policy allows only its own inline stylesheet (pinned by hash).
+Exit codes: `0` means written (`WARNING` lines name any evidence that isn't
+verified), and `1` means an error.
+
+Limitations:
+
+- The audit log is append-only against UPDATE and DELETE, but anyone who can
+  write to the database can add rows. `VERIFIED` means the evidence matches
+  the local log, which is not an external signature.
+- Only the current evidence schemas are rendered (device-info 1, packages 1,
+  apk-analysis 5). Older files are verified and listed, but not rendered.
+- Markdown viewers may auto-link URLs or e-mail addresses that appear in
+  evidence text.
 
 ## Layout
 

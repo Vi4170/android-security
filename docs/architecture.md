@@ -10,7 +10,7 @@ All code lives under `src/android_security_lab/`. Each package has one job.
 | `acquisition`   | Read-only collection: device info, package inventory, APKs    | partial     |
 | `evidence`      | Evidence records: canonical JSON, SHA-256, local JSON files   | partial     |
 | `analysis`      | Offline static analysis (APK manifest, resource-table names)  | partial     |
-| `reporting`     | Structured assessment reports                                 | placeholder |
+| `reporting`     | Offline reports from saved, re-verified evidence (MD/HTML)    | implemented |
 | `cli.py`        | argparse front end (`python -m android_security_lab ...`)     | implemented |
 
 ## Principles
@@ -170,6 +170,27 @@ ZIP member into memory and decodes it with a bounds-checked AXML parser.
 `tests/test_boundaries.py` fails if any module extracts archives,
 dynamically imports or evaluates code, or runs `adb pull` outside
 `authorization/session.py`.
+
+**Report != device access.** `reporting/` turns saved evidence into one
+report in this order:
+
+```
+data/evidence/<target>/*.json --verify.collect--> Items (hash + audit status)
+    --model.build--> Report (sections of plain-text blocks)
+    --render.markdown | render.to_html--> static text
+```
+
+`verify.py` reads each file as a regular file (with a size cap, and without
+following symlinks). It recomputes the SHA-256 with `evidence.canonical_json`,
+the same function that produced the stored hash, and looks for the
+`DEVICE_INFO_COLLECTED`, `PACKAGES_ENUMERATED` or `APK_ANALYZED` audit entry
+that records that hash. `model.py` is the only code that interprets evidence.
+Both renderers consume the same model and escape every string. The target
+database is opened with `TargetStore(path, readonly=True)` (SQLite `mode=ro`),
+and `TargetStore.recorded()` reads a target without applying a due expiry.
+`tests/test_boundaries.py` fails if `reporting/` imports a device,
+acquisition, session or gate module, `subprocess` or `socket`. The output is
+deterministic for the same evidence and report time.
 
 Device output is untrusted: values that are multi-line, contain control
 characters, or are longer than 256 characters are recorded as `malformed`

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import datetime, timedelta
 
-from . import __version__, config
+from . import __version__, config, reporting
 from .authorization import (
     MAX_AUTHORIZATION,
     Operation,
@@ -345,6 +346,25 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
     return EXIT_ERROR if record["status"] in ("failed", "inconsistent") else 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    now = utcnow()
+    try:
+        with TargetStore(args.db or config.targets_db(), readonly=True) as store:
+            target_id, text, items = reporting.generate(store, args.target_id, args.format, now)
+        path = reporting.save(text, target_id, args.format, now, args.output)
+    except (TargetError, reporting.ReportError, sqlite3.Error, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    counts = {s: sum(i.status is s for i in items) for s in reporting.Status}
+    print(f"Report written to {path}")
+    print("Evidence: " + (", ".join(f"{n} {s.value}" for s, n in counts.items() if n)
+                          or "none saved for this target"))
+    for i in items:
+        if i.status is not reporting.Status.VERIFIED:
+            print(f"WARNING: {i.file}: {i.status.value}", file=sys.stderr)
+    return 0
+
+
 # -- target commands -------------------------------------------------------------
 
 def _fmt(dt: datetime | None) -> str:
@@ -607,6 +627,23 @@ def build_parser() -> argparse.ArgumentParser:
     aanalyze.add_argument("--no-save", action="store_true",
                           help="keep neither the APK nor an evidence file")
     aanalyze.set_defaults(func=cmd_apk_analyze, serial=None)
+
+    rep = sub.add_parser(
+        "report", help="write an offline report from a target's saved evidence",
+        description="Build one report for a target from its saved evidence only: no device, "
+                    "adb, process or network is used, and no evidence is changed. Each "
+                    "evidence file is re-hashed and checked against the audit log, and its "
+                    "verification status (VERIFIED, HASH MISMATCH, MISSING AUDIT RECORD, "
+                    "UNVERIFIABLE) is shown with its facts. The report restates recorded "
+                    "observations; it does not judge, score or rank them. Written to "
+                    "data/reports/<target>/ unless --output is given; never overwrites. "
+                    "Exit codes: 0 written (see WARNING lines for unverified evidence), 1 error.")
+    rep.add_argument("target_id", help="target ID, e.g. T001")
+    rep.add_argument("--format", choices=reporting.FORMATS, default="markdown",
+                     help="report format (default: markdown)")
+    rep.add_argument("--output", help="write to this new file instead (not inside data/evidence)")
+    rep.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    rep.set_defaults(func=cmd_report)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", help=f"target database (default: {config.targets_db()})")

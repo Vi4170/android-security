@@ -230,8 +230,22 @@ MIGRATIONS = [
 
 
 class TargetStore:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, readonly: bool = False):
+        """readonly: open an existing, current-schema database with SQLite mode=ro; nothing
+        (no directory, migration, expiry or audit entry) can be written through it."""
         path = Path(path)
+        if readonly:
+            if not path.is_file():
+                raise TargetError(f"no target database at {path}")
+            self.conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                        isolation_level=None, timeout=10)
+            self.conn.row_factory = sqlite3.Row
+            version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != len(MIGRATIONS):
+                self.conn.close()
+                raise TargetError(f"database schema v{version} is not the current "
+                                  f"v{len(MIGRATIONS)}; run a target command first")
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path, isolation_level=None, timeout=10)
         self.conn.row_factory = sqlite3.Row
@@ -294,12 +308,14 @@ class TargetStore:
             (target_ref, action, len(reason_prefix), reason_prefix),
         ).fetchone() is not None
 
-    def audit_entries(self, target_ref: str | None = None, limit: int = 50) -> list[dict]:
+    def audit_entries(self, target_ref: str | None = None, limit: int | None = 50) -> list[dict]:
+        """The most recent `limit` entries (None: all), oldest first."""
         sql, args = "SELECT * FROM audit_log", []
         if target_ref:
             sql += " WHERE target_ref = ?"
             args.append(target_ref)
-        rows = self.conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+        rows = self.conn.execute(sql + " ORDER BY id DESC LIMIT ?",
+                                 (*args, -1 if limit is None else limit)).fetchall()
         return [dict(r) for r in reversed(rows)]
 
     def _change(self, action: str, ref: str, now: datetime, apply) -> Target:
@@ -362,6 +378,10 @@ class TargetStore:
         target_id = parse_target_id(ref)
         self._expire_due(require_aware(now or utcnow()))
         return self._fetch(target_id)
+
+    def recorded(self, ref: str) -> Target:
+        """The target exactly as stored: a due expiry is not applied (works read-only)."""
+        return self._fetch(parse_target_id(ref))
 
     def list_targets(self, now: datetime | None = None) -> list[Target]:
         self._expire_due(require_aware(now or utcnow()))
