@@ -35,6 +35,7 @@ from pathlib import Path
 
 from .. import config
 from ..evidence import canonical_json
+from . import signing
 
 CHAIN_VERSION = 1
 GENESIS = hashlib.sha256(b"android-security-lab/audit-chain/v1/genesis").hexdigest()
@@ -85,10 +86,34 @@ class Checkpoint:
     length: int | None = None
     head: str | None = None
     created_at: str | None = None
+    signature: str = signing.UNSIGNED  # see integrity.signing; "-" if unreadable
+    key_id: str | None = None
+    key_supplied: bool = False
+    signature_detail: str = "version-1 checkpoint (unsigned)"
+
+
+V1_FIELDS = frozenset({"format", "version", "chain_version", "genesis", "chain_length",
+                       "chain_head", "legacy_records", "legacy_digest", "created_at",
+                       "checkpoint_sha256"})
+V2_FIELDS = V1_FIELDS | {"key_id", "signature_algorithm", "signature"}
+
+
+def _no_duplicates(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate field")  # one field, one meaning
+    return dict(pairs)
+
+
+def payload(body: dict) -> dict:
+    """What is sealed and signed: everything except checkpoint_sha256 and the signature."""
+    return {k: v for k, v in body.items() if k not in ("checkpoint_sha256", "signature")}
 
 
 def _read_checkpoint(path: Path, source: str) -> Checkpoint | dict:
     """The sealed body, or an INVALID Checkpoint."""
+    def invalid(detail: str) -> Checkpoint:
+        return Checkpoint(source, "INVALID", detail, signature="-", signature_detail="-")
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):  # no symlinks (Windows has no O_NOFOLLOW)
             raise OSError("not a regular file")
@@ -99,23 +124,33 @@ def _read_checkpoint(path: Path, source: str) -> Checkpoint | dict:
             data = fh.read(MAX_CHECKPOINT + 1)
         if len(data) > MAX_CHECKPOINT:
             raise OSError(f"larger than {MAX_CHECKPOINT} bytes")
-        body = json.loads(data.decode("ascii"))
-        sealed = body.pop("checkpoint_sha256")
-        if sealed != hashlib.sha256(canonical_json(body)).hexdigest():
-            return Checkpoint(source, "INVALID", "checkpoint_sha256 does not match its content")
-        ok = (body.get("format") == CHECKPOINT_FORMAT and body.get("version") == 1
-              and body.get("chain_version") == CHAIN_VERSION and body.get("genesis") == GENESIS
-              and type(body.get("chain_length")) is int and body["chain_length"] >= 0
-              and isinstance(body.get("chain_head"), str) and HASH_RE.fullmatch(body["chain_head"])
-              and type(body.get("legacy_records")) is int
-              and isinstance(body.get("legacy_digest"), str))
+        body = json.loads(data.decode("ascii"), object_pairs_hook=_no_duplicates)
+        version = body.get("version")
+        if type(version) is not int or version not in (1, 2):
+            return invalid(f"unsupported checkpoint version {ascii(version)[:20]}")
+        if set(body) != (V1_FIELDS if version == 1 else V2_FIELDS):
+            return invalid(f"not a version-{version} audit checkpoint (unexpected or missing "
+                           "fields)")
+        if body["checkpoint_sha256"] != hashlib.sha256(canonical_json(payload(body))).hexdigest():
+            return invalid("checkpoint_sha256 does not match its content")
+        ok = (body["format"] == CHECKPOINT_FORMAT and body["chain_version"] == CHAIN_VERSION
+              and body["genesis"] == GENESIS
+              and type(body["chain_length"]) is int and body["chain_length"] >= 0
+              and isinstance(body["chain_head"], str) and HASH_RE.fullmatch(body["chain_head"])
+              and type(body["legacy_records"]) is int and isinstance(body["legacy_digest"], str)
+              and isinstance(body["created_at"], str))
         if not ok:
-            return Checkpoint(source, "INVALID", "not a version-1 audit checkpoint")
+            return invalid(f"not a version-{version} audit checkpoint")
+        if version == 2 and body["signature_algorithm"] != signing.ALGORITHM:
+            return invalid(f"unsupported signature algorithm "
+                           f"{ascii(body['signature_algorithm'])[:40]}")
+        if version == 2 and not (isinstance(body["key_id"], str)
+                                 and HASH_RE.fullmatch(body["key_id"])):
+            return invalid("key_id is not a SHA-256 key fingerprint")
         return body
     except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError,
             RecursionError) as exc:
-        return Checkpoint(source, "INVALID", f"unreadable or malformed ({type(exc).__name__})")
-
+        return invalid(f"unreadable or malformed ({type(exc).__name__})")
 
 def load_checkpoints(extra: list[str] = ()) -> list[tuple[str, Checkpoint | dict]]:
     """[(source, body or INVALID Checkpoint)] for data/integrity/*.json (newest
@@ -143,15 +178,39 @@ class ChainResult:
 
     @property
     def covered(self) -> int:
-        """Chained records fixed by a matching checkpoint (the first `covered` positions)."""
-        return max((c.length for c in self.checkpoints if c.status == "MATCHED"), default=0)
+        """Chained records fixed by a matching checkpoint whose signature is not invalid."""
+        return max((c.length for c in self.checkpoints if c.status == "MATCHED"
+                    and c.signature != signing.SIGNATURE_INVALID), default=0)
+
+    @property
+    def signed_covered(self) -> tuple[int, str | None]:
+        """(positions fixed by a matching, signature-verified checkpoint, its key ID)."""
+        best = max(((c.length, c.key_id) for c in self.checkpoints if c.status == "MATCHED"
+                    and c.signature == signing.SIGNATURE_VERIFIED), default=(0, None))
+        return best
+
+    def signature_covered(self, entry: dict) -> bool:
+        return (self.linkage(entry) == CHAIN_VERIFIED
+                and entry["chain_seq"] <= self.signed_covered[0])
 
     def coverage(self, entry: dict) -> str:
         if self.linkage(entry) != CHAIN_VERIFIED:
             return "-"
+        signed, key = self.signed_covered
+        if entry["chain_seq"] <= signed:
+            return (f"covered by a signature-verified checkpoint (key {key[:16]}, chain "
+                    f"positions 1-{signed})")
         if entry["chain_seq"] <= self.covered:
-            return f"covered by a checkpoint (chain positions 1-{self.covered})"
+            return (f"covered by a checkpoint that is not signature-verified (chain positions "
+                    f"1-{self.covered})")
         return "not covered by any checkpoint (appended after the newest one)"
+
+    @property
+    def signature_summary(self) -> str:
+        found = [c.signature for c in self.checkpoints if c.signature != "-"]
+        return ", ".join(f"{found.count(s)} {s}" for s in (
+            signing.SIGNATURE_VERIFIED, signing.SIGNED_UNTRUSTED, signing.SIGNATURE_INVALID,
+            signing.SIGNATURE_UNVERIFIABLE, signing.UNSIGNED) if s in found) or "none"
 
     @property
     def checkpoint_status(self) -> str:
@@ -184,8 +243,11 @@ def _bad_row(row) -> str | None:
     return None
 
 
-def verify_chain(store, checkpoints: list[tuple[str, Checkpoint | dict]] = ()) -> ChainResult:
-    """Walk the whole audit log once, in row order, bounded; never writes or repairs."""
+def verify_chain(store, checkpoints: list[tuple[str, Checkpoint | dict]] = (),
+                 public_keys: dict | None = None) -> ChainResult:
+    """Walk the whole audit log once, in row order, bounded; never writes or repairs.
+    `public_keys` ({key_id: signing.PublicKey}) are the only keys whose signatures count."""
+    public_keys = public_keys or {}
     result = ChainResult(CHAIN_VERIFIED)
     wanted = {body["chain_length"] for _, body in checkpoints if isinstance(body, dict)}
     at: dict[int, str] = {0: GENESIS} if 0 in wanted else {}
@@ -251,6 +313,10 @@ def verify_chain(store, checkpoints: list[tuple[str, Checkpoint | dict]] = ()) -
             c.status, c.detail = "MISMATCH", "the legacy (unchained) records differ"
         if c.status == "MISMATCH":
             _problem(result, f"checkpoint {source}: {c.detail}")
+        if body["version"] == 2:
+            c.key_id, c.key_supplied = body["key_id"], body["key_id"] in public_keys
+            c.signature, c.signature_detail = signing.check(
+                canonical_json(payload(body)), body["key_id"], body["signature"], public_keys)
         result.checkpoints.append(c)
 
     if result.problem_count:
@@ -262,15 +328,29 @@ def verify_chain(store, checkpoints: list[tuple[str, Checkpoint | dict]] = ()) -
 
 # -- writing a checkpoint (explicit operation) ----------------------------------------------
 
-def write_checkpoint(result: ChainResult, now: datetime) -> Path:
-    """Record the verified chain head in a new data/integrity/<utc-time>-checkpoint.json.
-    Refuses a chain that did not verify: a checkpoint never blesses altered records."""
+class CheckpointRefused(ValueError):
+    """The chain or an existing checkpoint did not verify, so nothing was written."""
+
+
+def write_checkpoint(result: ChainResult, now: datetime, signer=None) -> Path:
+    """Record the verified chain head in a new data/integrity/<utc-time>-checkpoint.json,
+    signed (version 2) when a signing.Signer is given. Refuses a chain that did not verify
+    or a checkpoint whose signature is invalid: a checkpoint never blesses altered records.
+    The audit chain itself is not written to."""
     if result.status not in (CHAIN_VERIFIED, LEGACY_UNCHAINED):
-        raise ValueError(f"audit chain is {result.status}; no checkpoint written")
-    body = _seal({"format": CHECKPOINT_FORMAT, "version": 1, "chain_version": CHAIN_VERSION,
-                  "genesis": GENESIS, "chain_length": result.length, "chain_head": result.head,
-                  "legacy_records": result.legacy, "legacy_digest": result.legacy_digest,
-                  "created_at": now.astimezone(timezone.utc).isoformat("T", "microseconds")})
+        raise CheckpointRefused(f"audit chain is {result.status}; no checkpoint written")
+    if any(c.signature == signing.SIGNATURE_INVALID for c in result.checkpoints):
+        raise CheckpointRefused("an existing checkpoint has an invalid signature; no "
+                                "checkpoint written")
+    body = {"format": CHECKPOINT_FORMAT, "version": 1, "chain_version": CHAIN_VERSION,
+            "genesis": GENESIS, "chain_length": result.length, "chain_head": result.head,
+            "legacy_records": result.legacy, "legacy_digest": result.legacy_digest,
+            "created_at": now.astimezone(timezone.utc).isoformat("T", "microseconds")}
+    if signer is not None:
+        body.update(version=2, key_id=signer.key_id, signature_algorithm=signing.ALGORITHM)
+    body = _seal(body)
+    if signer is not None:  # signed last, over exactly the sealed payload
+        body["signature"] = signing.encode_signature(signer.sign(canonical_json(payload(body))))
     folder = checkpoint_dir()
     folder.mkdir(parents=True, exist_ok=True)
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")

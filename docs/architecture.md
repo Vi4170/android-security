@@ -222,6 +222,27 @@ Threat model:
   by the attacker; and rollback to an older consistent state, except against
   a checkpoint copy kept elsewhere.
 
+**Signed != trusted.** `integrity/signing.py` loads the optional `cryptography`
+package lazily. It handles Ed25519 keys (PEM files, bounded, symlinks
+refused) and computes `key_id` as the SHA-256 of the raw public key.
+`write_checkpoint(..., signer)` writes version 2, which signs
+`canonical_json(payload)` with `payload` being everything except
+`checkpoint_sha256` and `signature`.
+
+`verify_chain(..., public_keys)` checks signatures only against the keys it is
+given. It reports `SIGNATURE_VERIFIED`, `SIGNED_UNTRUSTED`,
+`SIGNATURE_INVALID`, `UNSIGNED` or `UNVERIFIABLE` for each checkpoint,
+separately from the chain status.
+
+Coverage has three levels: signature-verified, not signature-verified, or
+none. A checkpoint with an invalid signature covers nothing. The checkpoint
+parser rejects duplicate JSON fields and any field set other than the exact
+version-1 or version-2 fields.
+
+A private key stored on this computer adds nothing against someone who
+controls it. The value of a signature comes from keeping the key, the public
+key and newer signed checkpoints elsewhere.
+
 `scripts/push_state.py` classifies whether a commit can be pushed as a plain
 fast-forward. It never fetches or pushes.
 

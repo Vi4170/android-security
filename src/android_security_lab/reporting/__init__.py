@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .. import config, integrity
 from ..authorization.store import Target, TargetStore
-from ..integrity import CHAIN_VERIFIED, LEGACY_UNCHAINED, ChainResult
+from ..integrity import CHAIN_VERIFIED, LEGACY_UNCHAINED, ChainResult, signing
 from .model import build
 from .render import RENDERERS, SUFFIXES
 from .verify import MAX_AUDIT_ENTRIES, Item, Status, collect
@@ -46,18 +46,27 @@ class Examination:
         """The audit-chain status of the entry that recorded this evidence's hash."""
         return self.chain.linkage(item.audit) if item.audit else None
 
-    def problems(self) -> list[str]:
-        """Everything short of fully verified; legacy (pre-chain) entries are not problems."""
+    def problems(self, require_signature: bool = False) -> list[str]:
+        """Everything short of fully verified; legacy (pre-chain) entries are not problems.
+        require_signature: every evidence entry must be covered by a checkpoint whose
+        signature verified with a supplied public key."""
         chain = self.chain  # its problems include checkpoint mismatches
         more = chain.problem_count - len(chain.problems)
         out = chain.problems + ([f"... and {more} more audit chain problems"] if more else [])
         out += [f"checkpoint {c.source}: INVALID ({c.detail})" for c in chain.checkpoints
                 if c.status == "INVALID"]
+        out += [f"checkpoint {c.source}: {c.signature} ({c.signature_detail})"
+                for c in chain.checkpoints
+                if c.signature in (signing.SIGNATURE_INVALID, signing.SIGNATURE_UNVERIFIABLE)]
+        if require_signature and not chain.signed_covered[0]:
+            out.append("no checkpoint signature verified with a supplied public key")
         for i in self.items:
             if i.status is not Status.VERIFIED:
                 out.append(f"{i.file}: evidence hash {i.status.value}")
             elif self.linkage(i) not in (CHAIN_VERIFIED, LEGACY_UNCHAINED):
                 out.append(f"{i.file}: audit linkage {self.linkage(i)}")
+            elif require_signature and not chain.signature_covered(i.audit):
+                out.append(f"{i.file}: not covered by a signature-verified checkpoint")
         return out + self.saved
 
 
@@ -77,18 +86,21 @@ def _saved(items: list[Item], audit: list[dict]) -> list[str]:
     return out
 
 
-def examine(store: TargetStore, target_ref: str, checkpoints: list[str] = ()) -> Examination:
+def examine(store: TargetStore, target_ref: str, checkpoints: list[str] = (),
+            public_keys: dict | None = None) -> Examination:
+    """public_keys: {key_id: signing.PublicKey}, the only keys whose signatures count."""
     target = store.recorded(target_ref)
-    chain = integrity.verify_chain(store, integrity.load_checkpoints(checkpoints))
+    chain = integrity.verify_chain(store, integrity.load_checkpoints(checkpoints), public_keys)
     audit = store.audit_entries(target.target_id, limit=MAX_AUDIT_ENTRIES)
     items = collect(target.target_id, audit)
     return Examination(target, items, chain, _saved(items, audit))
 
 
 def generate(store: TargetStore, target_ref: str, fmt: str = "markdown",
-             now: datetime | None = None) -> tuple[Examination, str]:
-    """(examination, report text). Same evidence, audit log and `now` -> same text."""
-    exam = examine(store, target_ref)
+             now: datetime | None = None, public_keys: dict | None = None
+             ) -> tuple[Examination, str]:
+    """(examination, report text). Same evidence, audit log, keys and `now` -> same text."""
+    exam = examine(store, target_ref, public_keys=public_keys)
     return exam, RENDERERS[fmt](build(exam, now or datetime.now(timezone.utc)))
 
 

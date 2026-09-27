@@ -247,15 +247,26 @@ def chain_section(chain) -> Section:
     s = Section("Audit Chain")
     s.add(Fields([("Audit chain", chain.status), ("Chained records", str(chain.length)),
                   ("Legacy (unchained) records", str(chain.legacy)),
-                  ("Chain head", chain.head), ("Checkpoints", chain.checkpoint_status)]),
+                  ("Chain head", chain.head), ("Checkpoints", chain.checkpoint_status),
+                  ("Checkpoint signatures", chain.signature_summary)]),
           Para(CHAIN_TEXT[chain.status]), Para(CHECKPOINT_TEXT[chain.checkpoint_status]))
     if chain.problems:
         more = chain.problem_count - len(chain.problems)
         s.add(Bullets(chain.problems + ([f"... and {more} more"] if more else [])))
     if chain.checkpoints:
-        s.add(Table(["Checkpoint", "Status", "Chain length", "Created at", "Detail"],
-                    [[c.source, c.status, opt(c.length, "-"), c.created_at or "-", c.detail]
-                     for c in chain.checkpoints]))
+        s.add(Table(["Checkpoint", "Status", "Chain length", "Created at", "Signature",
+                     "Key ID", "Public key supplied", "Detail"],
+                    [[c.source, c.status, opt(c.length, "-"), c.created_at or "-", c.signature,
+                      c.key_id or "-", ("yes" if c.key_supplied else "no") if c.key_id else "-",
+                      c.detail if c.signature_detail == "-" else
+                      f"{c.detail}; {c.signature_detail}"] for c in chain.checkpoints]))
+    s.add(Para("Checkpoint signatures (Ed25519): SIGNATURE_VERIFIED means the checkpoint was "
+               "signed by the private key matching a public key supplied for this report. It "
+               "does not show who holds that key, that this computer is trustworthy, that the "
+               "device is genuine, or that the evidence is true. SIGNED_UNTRUSTED means no "
+               "matching public key was supplied, so the signature was not checked; "
+               "SIGNATURE_INVALID means it did not verify, and that checkpoint covers nothing; "
+               "UNSIGNED means a version-1 checkpoint without a signature."))
     s.add(Para("The chain and its checkpoints are tamper-evident, not tamper-proof. "
                "CHAIN_VERIFIED means consistent with the local hash chain and checkpoints; it "
                "is not a digital signature. The chain uses no secret key, so anyone able to "
@@ -582,7 +593,8 @@ def build(exam, now: datetime) -> Report:
                 ("Audit linkage", ", ".join(f"{links.count(s)} {s}" for s in (
                     CHAIN_VERIFIED, CHAIN_BROKEN, LEGACY_UNCHAINED, UNVERIFIABLE))),
                 ("Audit chain", f"{exam.chain.status}; checkpoints: "
-                                f"{exam.chain.checkpoint_status}")]),
+                                f"{exam.chain.checkpoint_status}; signatures: "
+                                f"{exam.chain.signature_summary}")]),
         Para("Report generation time is when this document was produced. Each evidence item "
              "lists its own collection time."),
         Table(["Evidence type", "Files", "Rendered"],

@@ -326,7 +326,8 @@ def test_keyless_appends_are_shown_as_not_checkpoint_covered(db, fake):
     assert "not covered by any checkpoint (appended after the newest one)" in md
     assert "anyone able to write the database can append new, correctly chained records" in md
     checkpoint(db, NOW + timedelta(hours=3))
-    assert f"covered by a checkpoint (chain positions 1-{chain(db).length})" in text(db, "markdown")
+    assert (f"covered by a checkpoint that is not signature-verified (chain positions "
+            f"1-{chain(db).length})") in text(db, "markdown")
 
 
 def test_checkpoint_is_deterministic(tmp_path, monkeypatch):

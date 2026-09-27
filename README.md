@@ -492,6 +492,88 @@ What it does **not** protect against:
 Only a checkpoint copy kept somewhere else (`--checkpoint FILE`) can reveal
 the last two. A local checkpoint is not an external trust anchor.
 
+### Signed checkpoints (optional)
+
+```sh
+pip install -e .[signing]                                  # Ed25519 via the `cryptography` package
+python -m android_security_lab integrity key generate      # data/keys/ed25519-<id>.key + .pub
+python -m android_security_lab integrity key export-public --output E:\keys\lab.pub
+python -m android_security_lab integrity checkpoint --sign # or --key E:\keys\lab.key
+python -m android_security_lab integrity verify T001 --public-key E:\keys\lab.pub --require-signature
+python -m android_security_lab report T001 --public-key E:\keys\lab.pub
+```
+
+The standard library has no public-key signatures, so signing uses the
+optional `cryptography` package (Ed25519). Everything else works without it.
+Signing commands fail closed when it is missing: nothing is written, not even
+an unsigned checkpoint.
+
+**What a signature means.** A verified signature shows only that the
+checkpoint was signed by the private key matching a public key you supplied.
+It does not show who holds that key, that this computer is trustworthy, that
+the device is genuine, or that any evidence is true.
+
+Nothing is trusted by default. Only public keys passed with `--public-key`
+count, and a key found in `data/keys/` is never trusted just because it is
+there. Each checkpoint gets one of these signature statuses, reported
+separately from the chain status:
+
+- `SIGNATURE_VERIFIED`;
+- `SIGNED_UNTRUSTED`: no matching public key was supplied, including a key ID
+  mismatch;
+- `SIGNATURE_INVALID`: the checkpoint covers nothing, is counted as an
+  integrity problem (exit `4`), and blocks new checkpoints;
+- `UNSIGNED`: a version-1 checkpoint;
+- `UNVERIFIABLE`: `cryptography` is missing.
+
+`--require-signature` fails unless every evidence entry is covered by a
+checkpoint whose signature verified. This closes the Stage 8 gap of appended
+records for everything before the newest signed checkpoint.
+
+**Format.** Version-2 checkpoints add `key_id`, `signature_algorithm`
+(`ed25519`) and `signature` to the version-1 fields. The signature is
+Ed25519 over `canonical_json` of every field except `checkpoint_sha256` and
+`signature`: the format, version, chain length and head, legacy digest,
+creation time, key ID and algorithm.
+
+`key_id` is the SHA-256 of the raw 32-byte public key. It identifies a key,
+not a person. Version-1 checkpoints still verify unchanged. Parsing is
+strict. The following are refused:
+
+- duplicate JSON fields;
+- unexpected or missing fields;
+- other versions or algorithms;
+- non-canonical base64;
+- signatures that aren't 64 bytes.
+
+Size limits: key files 4 KiB, checkpoints 64 KiB, signatures 128 characters.
+Symlinked files are refused. Signing never writes to the audit chain.
+
+**Keys.** The private key is written as an unencrypted PKCS#8 PEM file (mode
+0600, never overwritten), and the public key as a SubjectPublicKeyInfo PEM
+file. The private key is never printed, logged, audited or reported. On
+POSIX, a private key that other users can read is refused unless
+`--allow-open-key-permissions` is given. On Windows the tool does not
+restrict or check file access, so keep the key in a folder only you can read.
+
+`*.key` and `data/` are git-ignored, and keys are refused inside
+`data/evidence/` or `data/reports/`.
+
+**Rotation.** Generate a new key and it gets a new file and a new key ID; it
+never replaces the old one. Old checkpoints keep verifying with the old public
+key, and never with the new one. You choose which public keys to pass.
+
+Limitations:
+
+- **A private key kept on this computer** can be used by anyone who controls
+  this computer to sign forged checkpoints. Keep it elsewhere, for example
+  with `integrity key generate --dir E:\keys` and `--key E:\keys\...`, and
+  verify with a public key kept elsewhere too.
+- **Rollback** to an older, correctly signed state is only revealed by a
+  newer signed checkpoint copy kept elsewhere (`--checkpoint FILE`).
+- **Signing adds evidence of tampering, not prevention.** It is not
+  tamper-proof.
+
 ## Layout
 
 See [docs/architecture.md](docs/architecture.md).

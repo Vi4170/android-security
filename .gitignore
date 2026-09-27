@@ -11,3 +11,6 @@ data/*
 !data/.gitkeep
 *.sqlite
 *.db
+
+# Signing keys (data/keys/ is covered by data/*; this also catches keys kept elsewhere)
+*.key

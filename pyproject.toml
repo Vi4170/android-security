@@ -12,7 +12,8 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+signing = ["cryptography>=42"]  # Ed25519 checkpoint signatures (integrity key/--sign)
+dev = ["pytest>=8", "cryptography>=42"]
 
 [project.scripts]
 android-security-lab = "android_security_lab.cli:main"

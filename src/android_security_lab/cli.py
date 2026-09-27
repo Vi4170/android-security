@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from . import __version__, config, integrity, reporting
+from .integrity import signing
 from .authorization import (
     MAX_AUTHORIZATION,
     Operation,
@@ -355,24 +358,27 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
     return EXIT_ERROR if record["status"] in ("failed", "inconsistent") else 0
 
 
-def _summary(exam) -> None:
+def _summary(exam, require_signature: bool = False) -> None:
     counts = {s: sum(i.status is s for i in exam.items) for s in reporting.Status}
     print("Evidence: " + (", ".join(f"{n} {s.value}" for s, n in counts.items() if n)
                           or "none saved for this target"))
     chain = exam.chain
     print(f"Audit chain: {chain.status} ({chain.length} chained, {chain.legacy} legacy records); "
           f"checkpoints: {chain.checkpoint_status}")
-    for problem in exam.problems():
+    print(f"Checkpoint signatures: {chain.signature_summary}")
+    for problem in exam.problems(require_signature):
         print(f"WARNING: {problem}", file=sys.stderr)
 
 
 def cmd_report(args: argparse.Namespace) -> int:
     now = utcnow()
     try:
+        keys = _public_keys(args.public_key)
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
-            exam, text = reporting.generate(store, args.target_id, args.format, now)
+            exam, text = reporting.generate(store, args.target_id, args.format, now, keys)
         path = reporting.save(text, exam.target.target_id, args.format, now, args.output)
-    except (TargetError, reporting.ReportError, sqlite3.Error, OSError) as exc:
+    except (TargetError, reporting.ReportError, signing.SigningError, sqlite3.Error,
+            OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     print(f"Report written to {path}")
@@ -380,45 +386,102 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _public_keys(paths: list[str] | None) -> dict:
+    """{key_id: PublicKey} for the public keys the user explicitly trusts."""
+    keys = [signing.load_public(p) for p in paths or []]
+    return {k.key_id: k for k in keys}
+
+
 def cmd_integrity_verify(args: argparse.Namespace) -> int:
     try:
+        keys = _public_keys(args.public_key)
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
-            exam = reporting.examine(store, args.target_id, args.checkpoint or [])
-    except (TargetError, sqlite3.Error, OSError) as exc:
+            exam = reporting.examine(store, args.target_id, args.checkpoint or [], keys)
+    except (TargetError, signing.SigningError, sqlite3.Error, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    for k in keys.values():
+        print(f"trusted public key {k.key_id} ({k.source})")
     for c in exam.chain.checkpoints:
-        print(f"checkpoint {c.source}: {c.status} ({c.detail})")
+        signed = "" if c.signature == "-" else f"; signature {c.signature} ({c.signature_detail})"
+        print(f"checkpoint {c.source}: {c.status} ({c.detail}){signed}")
     for i in exam.items:
         print(f"{i.file}: evidence hash {i.status.value}, audit linkage "
               f"{exam.linkage(i) or 'none'}"
               + (f"; {exam.chain.coverage(i.audit)}" if exam.linkage(i) == "CHAIN_VERIFIED" else ""))
-    _summary(exam)
-    problems = exam.problems()
+    _summary(exam, args.require_signature)
+    problems = exam.problems(args.require_signature)
     print("Result: " + ("integrity problems found" if problems else "no integrity problems found"))
     return EXIT_INTEGRITY if problems else 0
 
 
 def cmd_integrity_checkpoint(args: argparse.Namespace) -> int:
     try:
+        signer = None
+        if args.sign or args.key:
+            signer = signing.load_private(args.key or signing.default_private_key(),
+                                          args.allow_open_key_permissions)
+        keys = _public_keys(args.public_key)
+        if signer:  # this key's own earlier checkpoints are checked with it too
+            keys[signer.key_id] = signer.public
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
-            chain = integrity.verify_chain(store, integrity.load_checkpoints())
+            chain = integrity.verify_chain(store, integrity.load_checkpoints(), keys)
         if chain.checkpoint_status == "INVALID":
-            raise ValueError("an existing checkpoint is invalid; no checkpoint written")
-        path = integrity.write_checkpoint(chain, utcnow())
-    except (TargetError, sqlite3.Error, OSError) as exc:
+            raise integrity.CheckpointRefused("an existing checkpoint is invalid; no checkpoint "
+                                              "written")
+        path = integrity.write_checkpoint(chain, utcnow(), signer)
+    except (TargetError, signing.SigningError, sqlite3.Error, OSError) as exc:  # fail closed
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    except ValueError as exc:  # a chain or checkpoint that did not verify is never blessed
+    except integrity.CheckpointRefused as exc:  # never bless what did not verify
         print(f"error: {exc}", file=sys.stderr)
         for problem in chain.problems:
             print(f"WARNING: {problem}", file=sys.stderr)
         return EXIT_INTEGRITY
     print(f"Checkpoint written to {path}")
     print(f"Chain length {chain.length}, head {chain.head}")
+    if signer:
+        print(f"Signed with key {signer.key_id} (Ed25519)")
     print("Keep a copy somewhere else to check this machine's log against it later.")
     return 0
 
+
+def cmd_key_generate(args: argparse.Namespace) -> int:
+    try:
+        kid, private, public = signing.generate(Path(args.dir) if args.dir else None)
+    except (signing.SigningError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Key ID:      {kid}")
+    print(f"Private key: {private}  (keep it private; it is never printed)")
+    print(f"Public key:  {public}")
+    if os.name != "posix":
+        print("Note: on Windows the private key file's access is not restricted by this tool; "
+              "keep it in a folder only you can read.")
+    print("Export the public key and store it away from this computer; verifiers trust only "
+          "the public keys they are given.")
+    return 0
+
+
+def cmd_key_export_public(args: argparse.Namespace) -> int:
+    try:
+        signer = signing.load_private(args.key or signing.default_private_key(),
+                                      args.allow_open_key_permissions)
+        pem = signer.public.pem()
+        if args.output:
+            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_BINARY", 0), 0o644)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(pem)
+    except (signing.SigningError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Key ID: {signer.key_id}", file=sys.stderr)
+    if args.output:
+        print(f"Public key written to {args.output}", file=sys.stderr)
+    else:
+        sys.stdout.write(pem.decode("ascii"))
+    return 0
 
 # -- target commands -------------------------------------------------------------
 
@@ -697,6 +760,9 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--format", choices=reporting.FORMATS, default="markdown",
                      help="report format (default: markdown)")
     rep.add_argument("--output", help="write to this new file instead (not inside data/evidence)")
+    rep.add_argument("--public-key", action="append", metavar="FILE",
+                     help="trust this Ed25519 public key (PEM) when showing checkpoint "
+                          "signatures; repeatable")
     rep.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     rep.set_defaults(func=cmd_report)
 
@@ -716,6 +782,12 @@ def build_parser() -> argparse.ArgumentParser:
     iverify.add_argument("--checkpoint", action="append",
                          help="also check against this checkpoint file (e.g. a copy kept "
                               "elsewhere); repeatable")
+    iverify.add_argument("--public-key", action="append", metavar="FILE",
+                         help="trust this Ed25519 public key (PEM) when checking checkpoint "
+                              "signatures; repeatable. No key is trusted otherwise")
+    iverify.add_argument("--require-signature", action="store_true",
+                         help="also fail (exit 4) unless every evidence entry is covered by a "
+                              "checkpoint whose signature verified with a --public-key")
     iverify.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     iverify.set_defaults(func=cmd_integrity_verify)
     icheck = isub.add_parser(
@@ -724,8 +796,36 @@ def build_parser() -> argparse.ArgumentParser:
                     "records) to data/integrity/<utc-time>-checkpoint.json. Refused (exit 4) "
                     "if the chain or an existing checkpoint does not verify: a checkpoint "
                     "never turns altered records into trusted ones. Never overwrites.")
+    icheck.add_argument("--sign", action="store_true",
+                        help="sign the checkpoint (Ed25519) with --key, or the only key in "
+                             "data/keys/; fails, writing nothing, if no key can be used")
+    icheck.add_argument("--key", metavar="FILE", help="private key to sign with (implies --sign)")
+    icheck.add_argument("--allow-open-key-permissions", action="store_true",
+                        help="POSIX: use a private key that other users can read")
+    icheck.add_argument("--public-key", action="append", metavar="FILE",
+                        help="also check existing checkpoints signed by this trusted public "
+                             "key; any invalid signature refuses the new checkpoint")
     icheck.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     icheck.set_defaults(func=cmd_integrity_checkpoint)
+
+    ikey = isub.add_parser(
+        "key", help="checkpoint signing keys (Ed25519; needs the 'signing' extra)",
+        description="A signature shows only that a checkpoint was signed by the private key "
+                    "matching a public key. Verifiers trust only the public keys they are "
+                    "given (--public-key); keep an exported copy away from this computer. The "
+                    "private key is never printed.")
+    ksub = ikey.add_subparsers(dest="key_command", required=True)
+    kgen = ksub.add_parser("generate", help="create a new key pair (never overwrites)")
+    kgen.add_argument("--dir", help="where to write it (default: data/keys/; never inside "
+                                    "data/evidence/ or data/reports/)")
+    kgen.set_defaults(func=cmd_key_generate)
+    kexp = ksub.add_parser("export-public", help="write or print the public key and its ID")
+    kexp.add_argument("--key", metavar="FILE",
+                      help="private key (default: the only key in data/keys/)")
+    kexp.add_argument("--output", metavar="FILE", help="new file to write (default: stdout)")
+    kexp.add_argument("--allow-open-key-permissions", action="store_true",
+                      help="POSIX: use a private key that other users can read")
+    kexp.set_defaults(func=cmd_key_export_public)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", help=f"target database (default: {config.targets_db()})")
