@@ -13,6 +13,7 @@ from pathlib import Path
 from . import __version__, config, integrity, reporting
 from .integrity import signing
 from .integrity.policy import IntegrityPolicy
+from .reporting import bundle
 from .authorization import (
     MAX_AUTHORIZATION,
     Operation,
@@ -485,6 +486,59 @@ def cmd_key_generate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bundle_export(args: argparse.Namespace) -> int:
+    try:
+        with TargetStore(args.db or config.targets_db(), readonly=True) as store:
+            path, manifest, skipped, exam = bundle.export(store, args.target_id,
+                                                          Path(args.output))
+    except (TargetError, bundle.BundleError, sqlite3.Error, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Bundle written to {path}")
+    print(f"Files:         {len(manifest['files'])} (+ {bundle.MANIFEST})")
+    print(f"Bundle SHA-256: {manifest['bundle_sha256']}")
+    for s in skipped:
+        print(f"WARNING: not bundled: {s}", file=sys.stderr)
+    _summary(exam)
+    print("Record the bundle SHA-256 somewhere else to check it later (--expect-sha256).")
+    return 0
+
+
+def cmd_bundle_verify(args: argparse.Namespace) -> int:
+    try:
+        keys = _public_keys(args.public_key, args.key_id)
+        if args.expect_sha256 is not None:
+            bundle.parse_sha256(args.expect_sha256)
+    except (signing.SigningError, bundle.BundleError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    result = bundle.verify(Path(args.bundle), keys, args.require_signature, args.expect_sha256)
+    print(f"Bundle:         {args.bundle}")
+    if result.target_id:
+        print(f"Target:         {result.target_id}")
+        print(f"Bundle SHA-256: {result.bundle_sha256} ({result.files} files, all present and "
+              "matching the manifest)")
+    for k in keys.values():
+        print(f"trusted public key {k.key_id} (fingerprint "
+              f"{'pinned' if k.pinned else 'not pinned'})")
+    if result.exam:
+        chain = result.exam.chain
+        print(f"Audit chain:    {chain.status} ({chain.length} chained, {chain.legacy} legacy "
+              f"records); checkpoints: {chain.checkpoint_status}")
+        for c in chain.checkpoints:
+            signed = "" if c.signature == "-" else f"; signature {c.signature}"
+            print(f"checkpoint {c.source}: {c.status} ({c.detail}){signed}")
+        for i in result.exam.items:
+            link = result.exam.linkage(i)
+            print(f"{i.file}: evidence hash {i.status.value}, audit linkage {link or 'none'}"
+                  + (f"; {chain.coverage(i.audit)}" if link == "CHAIN_VERIFIED" else ""))
+    for note in result.notes:
+        print(f"NOTE: {note}")
+    code = f"{result.failure.value}: " if result.failure else ""
+    print(f"Result: {result.status} ({code}{result.detail})")
+    return 0 if result.ok else EXIT_INTEGRITY
+
+
 def cmd_key_import_public(args: argparse.Namespace) -> int:
     try:
         key, path = signing.import_public(Path(args.file), args.key_id,
@@ -835,6 +889,46 @@ def build_parser() -> argparse.ArgumentParser:
                           "of band); a key file with another fingerprint is refused; repeatable")
     rep.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     rep.set_defaults(func=cmd_report)
+
+    bnd = sub.add_parser(
+        "bundle", help="portable evidence bundles, verifiable offline on another machine",
+        description="Package a target's saved evidence, its APKs, the audit log, the "
+                    "checkpoints and export-time results into a new directory with a "
+                    "deterministic manifest (path, size, SHA-256, type of every file) and a "
+                    "bundle SHA-256. Nothing is collected from any device; no key is "
+                    "bundled.")
+    bsub = bnd.add_subparsers(dest="bundle_command", required=True)
+    bexp = bsub.add_parser(
+        "export", help="write a new bundle directory for a target",
+        description="Reads the target database (read-only), data/evidence/<target>/ and "
+                    "data/integrity/ only. The whole audit log is included, because the hash "
+                    "chain covers all targets. Refuses an existing directory. Exit codes: 0 "
+                    "written, 1 error.")
+    bexp.add_argument("target_id", help="target ID, e.g. T001")
+    bexp.add_argument("--output", required=True, metavar="DIR", help="new directory to create")
+    bexp.add_argument("--db", help=f"target database (default: {config.targets_db()})")
+    bexp.set_defaults(func=cmd_bundle_export)
+    bver = bsub.add_parser(
+        "verify", help="verify a bundle offline (no database, device, adb or private key)",
+        description="Checks the bundle's structure, manifest and bundle SHA-256, every file's "
+                    "size and SHA-256, the evidence hashes and audit records, the audit hash "
+                    "chain, the checkpoints, APKs against their analyses and target "
+                    "consistency. With --public-key (or --require-signature), all evidence "
+                    "must also be covered by a checkpoint signed by a supplied key. Results: "
+                    "VERIFIED or SIGNATURE_VERIFIED (exit 0); UNVERIFIED, HASH MISMATCH, "
+                    "CHAIN_BROKEN, CHECKPOINT_MISMATCH, SIGNATURE_INVALID or UNVERIFIABLE "
+                    "(exit 4); 1 on a usage error.")
+    bver.add_argument("bundle", help="bundle directory")
+    bver.add_argument("--public-key", action="append", metavar="FILE",
+                      help="trusted Ed25519 public key (PEM); repeatable. Requires signatures")
+    bver.add_argument("--key-id", action="append", metavar="HEX",
+                      help="pin a --public-key to its SHA-256 fingerprint; repeatable")
+    bver.add_argument("--require-signature", action="store_true",
+                      help="fail unless all evidence is covered by a checkpoint signed by a "
+                           "--public-key (without one: UNVERIFIED)")
+    bver.add_argument("--expect-sha256", metavar="HEX",
+                      help="the bundle SHA-256 recorded elsewhere; fail if it differs")
+    bver.set_defaults(func=cmd_bundle_verify)
 
     integ = sub.add_parser(
         "integrity", help="verify the audit hash chain and evidence offline",

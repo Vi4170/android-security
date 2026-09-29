@@ -266,6 +266,34 @@ the supplied anchors and, per checkpoint, whether it was verified with one.
 This is a manually carried anchor, not PKI: no certificates, revocation or
 key discovery.
 
+**Exported != trusted.** `reporting/bundle.py` writes and reads evidence
+bundles. `export()` copies the saved evidence, the APKs that have an analysis
+record, and `data/integrity/` byte for byte, and writes `target.json`, the
+whole audit log and export-time results. It builds a manifest sorted by path
+(path, size, SHA-256, type) and a `bundle_sha256` over its `canonical_json`,
+with no timestamps, so it is deterministic. It never reads keys. It creates a
+new directory and removes it again if any step fails.
+
+`verify()` never trusts the bundle. It validates the manifest (an exact field
+set, one allowed shape per type, sorting and size limits) and walks the
+directory, refusing links, junctions and unexpected entries. It hashes every
+member, rebuilds the `Target`, and loads the audit log into an in-memory,
+affinity-free SQLite table so that the unchanged `integrity.verify_chain()`
+checks it against the bundled checkpoints
+(`load_checkpoints(folder=...)`). `reporting.verify.collect(..., root=...)`
+checks the evidence.
+
+It then applies `integrity.policy.evaluate()`: the Stage 10 rules, factored
+out of the acquisition gate so both use one implementation, with signature
+coverage required only when keys are supplied or required. Finally it
+cross-checks APK bytes against their analyses. Anything unexpected is
+`UNVERIFIABLE`, never verified.
+
+The whole audit log is exported because the chain is global, and hash-only
+records of other targets would make splicing undetectable. The module is
+under `reporting/`, so `tests/test_boundaries.py` keeps device, session, gate,
+process and network code out of it.
+
 **Authorized operation != integrity established.** `integrity/policy.py` is
 the explicit APK-acquisition policy. `IntegrityPolicy(require_signed_checkpoint,
 trusted_keys, checkpoints)` accepts only `signing.PublicKey` objects whose

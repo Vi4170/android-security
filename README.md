@@ -639,6 +639,95 @@ checkpoint copy kept off the assessment machine (`--checkpoint`). There are
 no certificates, revocation, key servers or expiry: rotation means passing a
 different `--public-key`/`--key-id`.
 
+### Portable evidence bundles
+
+```sh
+python -m android_security_lab bundle export T001 --output E:\T001-bundle
+#   prints the bundle SHA-256: record it somewhere else
+python -m android_security_lab bundle verify E:\T001-bundle --public-key lab.pub --key-id <key ID> --expect-sha256 <bundle SHA-256>
+```
+
+`bundle export` packages one target's saved evidence, so that another machine
+can check it offline with only this project, the bundle and a public key. No
+database, device, adb, private key or network is needed there. Nothing is
+collected from a device.
+
+The bundle is a new directory, never merged or overwritten, containing:
+
+| File | Contents |
+| --- | --- |
+| `bundle.json` | the manifest: format and version, target ID, every other file's path, size, SHA-256 and type (sorted by path), and `bundle_sha256` = SHA-256 of the canonical manifest |
+| `target.json` | the target as recorded |
+| `audit/audit-log.json` | the **whole** audit log, with every hash-chain column |
+| `evidence/<target>/*.json` | the saved evidence, byte for byte |
+| `evidence/<target>/*-apk-analysis.apk` | each pulled APK whose analysis record is bundled |
+| `integrity/*.json` | the checkpoints, byte for byte |
+| `verification.json` | export-time results, informational only; `verify` recomputes everything |
+
+No key, trust store, report, work file or unknown file is ever included.
+Files in the evidence directory that are not saved evidence are listed as
+"not bundled". No export time is recorded, so the same evidence state always
+produces the same manifest and `bundle_sha256`.
+
+The whole audit log is included because the hash chain runs over all
+targets. A record can only be checked against the one before it by
+re-hashing its content. Omitting other targets' records, or replacing them
+with hashes, would let an altered record be spliced in without breaking the
+chain. So a bundle does carry other targets' audit records (actions, results,
+reasons), though none of their evidence.
+
+`bundle verify` checks, in order:
+
+1. the structure;
+2. the manifest and its `bundle_sha256` (and `--expect-sha256`, if given);
+3. every file's size and SHA-256;
+4. the target's consistency;
+5. the audit chain and checkpoints;
+6. each evidence file's hash and audit record;
+7. each APK against the SHA-256 in its analysis;
+8. with `--public-key` (optionally pinned with `--key-id`) or
+   `--require-signature`, that all evidence is covered by a checkpoint signed
+   by a supplied key.
+
+The checks reuse the Stage 8–11 code and the Stage 10 policy rules.
+
+| Result | Meaning | Exit |
+| --- | --- | --- |
+| `SIGNATURE_VERIFIED` | all of the above, and all evidence is under a checkpoint verified with a supplied key | 0 |
+| `VERIFIED` | internally consistent, but no key was supplied, so it shows consistency only (said explicitly) | 0 |
+| `UNVERIFIED` | a required signature or coverage is not established (no key, unsigned, untrusted or wrong key, not covered), or evidence has no audit record | 4 |
+| `HASH MISMATCH` | a file differs from the manifest, a listed file is missing, evidence differs from its recorded hash, an APK differs from its analysis, or the bundle SHA-256 is not the expected one | 4 |
+| `CHAIN_BROKEN` | the audit chain does not verify | 4 |
+| `CHECKPOINT_MISMATCH` | a checkpoint disagrees with the bundled log (truncated, rebuilt, rolled back) | 4 |
+| `SIGNATURE_INVALID` | a checkpoint's signature fails under a supplied key | 4 |
+| `UNVERIFIABLE` | malformed or unexpected content, a link, or something that could not be checked | 4 |
+
+The precise Stage 10 state (for example `SIGNED_UNTRUSTED` or
+`EVIDENCE_MISMATCH`) is printed with the result. A bad `--public-key` or
+`--key-id` mismatch is a usage error (exit 1), before the bundle is read.
+
+**Safe reading.** It is a directory, not an archive, so nothing is ever
+extracted. Every manifest path must match the exact shape of its type, which
+rules out absolute paths, drive letters, `\`, `..`, `.`, empty segments,
+duplicates (including by case), out-of-order entries and unknown types. Every
+type has a size limit (APK 512 MiB, evidence 64 MiB, audit log 256 MiB,
+checkpoint 64 KiB, manifest 8 MiB, 10,000 files).
+
+Links and junctions anywhere, special files, and unexpected files or
+directories are refused. Files are read without following links and are
+bounded by their listed size. JSON with duplicate fields is refused. The
+audit log is checked in a private in-memory SQLite table: values must be
+text, integers or null, and the table has no type conversion.
+
+**Limitations.** Without a trust anchor or an `--expect-sha256` value recorded
+elsewhere, a verified bundle shows only internal consistency: anyone can
+rebuild a consistent bundle. With a signed checkpoint, tampering with covered
+evidence is detected. Evidence newer than the newest signed checkpoint is only
+chain-verified (`UNVERIFIED` when a signature is required), so sign a
+checkpoint before exporting. Rollback is detected only against a newer signed
+checkpoint that is in the bundle. Files are hashed, then read again for
+parsing; a concurrent writer on the verifying machine is not defended against.
+
 ### Signed integrity for APK acquisition (optional policy)
 
 ```sh

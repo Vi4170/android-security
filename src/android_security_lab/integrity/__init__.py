@@ -152,10 +152,12 @@ def _read_checkpoint(path: Path, source: str) -> Checkpoint | dict:
             RecursionError) as exc:
         return invalid(f"unreadable or malformed ({type(exc).__name__})")
 
-def load_checkpoints(extra: list[str] = ()) -> list[tuple[str, Checkpoint | dict]]:
-    """[(source, body or INVALID Checkpoint)] for data/integrity/*.json (newest
-    MAX_CHECKPOINTS, by name) and any extra checkpoint files given explicitly."""
-    folder = checkpoint_dir()
+def load_checkpoints(extra: list[str] = (), folder: Path | None = None
+                     ) -> list[tuple[str, Checkpoint | dict]]:
+    """[(source, body or INVALID Checkpoint)] for data/integrity/*.json (or `folder`, e.g. an
+    evidence bundle's; newest MAX_CHECKPOINTS, by name) and any extra checkpoint files given
+    explicitly."""
+    folder = folder or checkpoint_dir()
     names = sorted(p.name for p in folder.iterdir() if p.suffix == ".json") \
         if folder.is_dir() else []
     found = [(n, _read_checkpoint(folder / n, n)) for n in names[-MAX_CHECKPOINTS:]]

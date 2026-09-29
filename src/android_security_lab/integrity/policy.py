@@ -111,21 +111,41 @@ def check(store, target_id: str, inventory: dict, policy: IntegrityPolicy) -> In
 def _check(store, target_id: str, inventory: dict, policy: IntegrityPolicy) -> IntegrityResult:
     from .. import reporting  # reporting imports integrity; resolved at call time
 
-    def fail(failure: Failure, detail: str) -> IntegrityResult:
-        return IntegrityResult(failure, detail)
-
     if not policy.require_signed_checkpoint:
         raise ValueError("no integrity requirement to check")  # callers skip; never a pass
     keys = {k.key_id: k for k in policy.trusted_keys}
-    if not keys:
-        return fail(Failure.MISSING_PUBLIC_KEY, "no trusted public key was supplied")
+    if not keys:  # checked before reading anything
+        return IntegrityResult(Failure.MISSING_PUBLIC_KEY, "no trusted public key was supplied")
     try:
         signing._crypto()
     except signing.SigningError:
-        return fail(Failure.CRYPTO_UNAVAILABLE, "the 'cryptography' package is not available, "
-                                                "so no signature can be verified")
-
+        return IntegrityResult(Failure.CRYPTO_UNAVAILABLE, "the 'cryptography' package is not "
+                                                           "available, so no signature can be "
+                                                           "verified")
     exam = reporting.examine(store, target_id, list(policy.checkpoints), keys)
+    return evaluate(exam, keys, True, inventory)
+
+
+def evaluate(exam, keys: dict, require_signature: bool,
+             inventory: dict | None = None) -> IntegrityResult:
+    """The first thing short of verified in an Examination (from reporting.examine, or from
+    an evidence bundle), as one precise Failure; a pass only if there is none. Without
+    require_signature, signature coverage is not required but everything else is, and an
+    invalid signature under a supplied key still fails. `inventory` ({"file", "sha256"}) is
+    the evidence an APK path was taken from: it must be present and unchanged."""
+    from .. import reporting
+
+    def fail(failure: Failure, detail: str) -> IntegrityResult:
+        return IntegrityResult(failure, detail)
+
+    if require_signature:
+        if not keys:
+            return fail(Failure.MISSING_PUBLIC_KEY, "no trusted public key was supplied")
+        try:
+            signing._crypto()
+        except signing.SigningError:
+            return fail(Failure.CRYPTO_UNAVAILABLE, "the 'cryptography' package is not "
+                                                    "available, so no signature can be verified")
     chain = exam.chain
     for c in chain.checkpoints:
         if c.status == "INVALID":
@@ -142,19 +162,22 @@ def _check(store, target_id: str, inventory: dict, policy: IntegrityPolicy) -> I
             return fail(Failure.CRYPTO_UNAVAILABLE, f"checkpoint {c.source}: {c.signature_detail}")
         if c.signature == signing.SIGNATURE_INVALID:
             return fail(Failure.SIGNATURE_INVALID, f"checkpoint {c.source}: {c.signature_detail}")
-    if not chain.checkpoints:
-        return fail(Failure.NO_CHECKPOINT, "no checkpoint exists (`integrity checkpoint --sign`)")
-    verified = [c for c in chain.checkpoints
-                if c.status == "MATCHED" and c.signature == signing.SIGNATURE_VERIFIED]
-    if not verified:
-        if any(c.signature == signing.SIGNED_UNTRUSTED for c in chain.checkpoints):
-            return fail(Failure.SIGNED_UNTRUSTED, "no checkpoint is signed by a trusted public "
-                                                  "key (signed by another key ID)")
-        return fail(Failure.UNSIGNED, "no checkpoint is signed")
-    best = max(verified, key=lambda c: c.length)
+    best = None
+    if require_signature:
+        if not chain.checkpoints:
+            return fail(Failure.NO_CHECKPOINT,
+                        "no checkpoint exists (`integrity checkpoint --sign`)")
+        verified = [c for c in chain.checkpoints
+                    if c.status == "MATCHED" and c.signature == signing.SIGNATURE_VERIFIED]
+        if not verified:
+            if any(c.signature == signing.SIGNED_UNTRUSTED for c in chain.checkpoints):
+                return fail(Failure.SIGNED_UNTRUSTED, "no checkpoint is signed by a trusted "
+                                                      "public key (signed by another key ID)")
+            return fail(Failure.UNSIGNED, "no checkpoint is signed")
+        best = max(verified, key=lambda c: c.length)
 
     def covered(failure_detail: str, item) -> IntegrityResult | None:
-        """None if `item` is verified evidence covered by `best`, else the failure."""
+        """None if `item` is verified evidence (covered by `best` when required)."""
         if item.status is reporting.Status.MISSING_AUDIT_RECORD:
             return fail(Failure.AUDIT_MISMATCH, f"{failure_detail}{item.file}: no audit entry "
                                                 "records its hash")
@@ -164,22 +187,29 @@ def _check(store, target_id: str, inventory: dict, policy: IntegrityPolicy) -> I
         if exam.linkage(item) not in (CHAIN_VERIFIED, LEGACY_UNCHAINED):
             return fail(Failure.AUDIT_MISMATCH, f"{failure_detail}{item.file}: audit linkage "
                                                 f"{exam.linkage(item)}")
-        if not (exam.linkage(item) == CHAIN_VERIFIED and item.audit["chain_seq"] <= best.length):
+        if best is not None and not (exam.linkage(item) == CHAIN_VERIFIED
+                                     and item.audit["chain_seq"] <= best.length):
             return fail(Failure.NOT_COVERED, f"{failure_detail}{item.file}: not covered by the "
                                              f"signature-verified checkpoint (positions "
                                              f"1-{best.length})")
         return None
 
-    inv = next((i for i in exam.items if i.file == inventory.get("file")), None)
-    if inv is None or inv.computed_sha256 != inventory.get("sha256"):
-        return fail(Failure.EVIDENCE_MISMATCH, "the package inventory used is not the one found "
-                                               "on disk now")
-    for label, item in [("package inventory ", inv)] + [("", i) for i in exam.items]:
+    checked = [("", i) for i in exam.items]
+    if inventory is not None:
+        inv = next((i for i in exam.items if i.file == inventory.get("file")), None)
+        if inv is None or inv.computed_sha256 != inventory.get("sha256"):
+            return fail(Failure.EVIDENCE_MISMATCH, "the package inventory used is not the one "
+                                                   "found on disk now")
+        checked.insert(0, ("package inventory ", inv))
+    for label, item in checked:
         if (failure := covered(label, item)) is not None:
             return failure
     if exam.saved:
         return fail(Failure.EVIDENCE_MISMATCH, exam.saved[0])
-    if problems := exam.problems(require_signature=True):  # same rule as `integrity verify`
+    if problems := exam.problems(require_signature):  # same rule as `integrity verify`
         return fail(Failure.INTEGRITY_PROBLEM, problems[0])
+    if best is None:
+        return IntegrityResult(None, "audit chain and evidence verified; signature not "
+                                     "required", chain_length=chain.length)
     return IntegrityResult(None, "signed integrity checkpoint verified", best.source,
                            best.key_id, best.length, chain.length, keys[best.key_id].pinned)

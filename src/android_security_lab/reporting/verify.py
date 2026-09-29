@@ -92,8 +92,8 @@ def _audit(entry: dict) -> dict:
                                        "record_hash")}
 
 
-def examine(path: Path, target_id: str, audit: list[dict]) -> Item:
-    rel = path.relative_to(config.data_dir()).as_posix()
+def examine(path: Path, target_id: str, audit: list[dict], root: Path | None = None) -> Item:
+    rel = path.relative_to(root or config.data_dir()).as_posix()
     name = NAME_RE.fullmatch(path.name)
     if not name:
         return Item(rel, Status.UNVERIFIABLE, "file name is not <time>-<kind>.json")
@@ -150,9 +150,12 @@ def examine(path: Path, target_id: str, audit: list[dict]) -> Item:
                 record=record if renderable else None)
 
 
-def collect(target_id: str, audit: list[dict]) -> list[Item]:
-    """Every *.json file in the target's evidence directory, in name (= time) order."""
-    root = config.data_dir() / "evidence" / target_id
-    if not root.is_dir():
+def collect(target_id: str, audit: list[dict], root: Path | None = None) -> list[Item]:
+    """Every *.json file in the target's evidence directory under `root` (default: the data
+    directory; an evidence bundle's directory otherwise), in name (= time) order."""
+    root = root or config.data_dir()
+    folder = root / "evidence" / target_id
+    if not folder.is_dir():
         return []
-    return [examine(p, target_id, audit) for p in sorted(root.iterdir()) if p.suffix == ".json"]
+    return [examine(p, target_id, audit, root) for p in sorted(folder.iterdir())
+            if p.suffix == ".json"]
