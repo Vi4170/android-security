@@ -415,12 +415,12 @@ def test_report_shows_signature_status(db, fake, keys):
     kid = keys["a"][0]
     md = report(db, "markdown")
     row = next(line for line in md.splitlines() if "checkpoint.json" in line and "| MATCHED" in line)
-    assert "SIGNED\\_UNTRUSTED" in row and kid in row and "| no |" in row
+    assert "SIGNED\\_UNTRUSTED" in row and kid in row and "| not supplied |" in row
     assert "SIGNATURE\\_VERIFIED" not in row
     assert "not signature\\-verified" in md or "not signature-verified" in md
     md = report(db, "markdown", keys["a"][2])
     row = next(line for line in md.splitlines() if "checkpoint.json" in line and "| MATCHED" in line)
-    assert "SIGNATURE\\_VERIFIED" in row and "| yes |" in row
+    assert "SIGNATURE\\_VERIFIED" in row and "| verified with the supplied trust anchor |" in row
     assert f"signature-verified checkpoint (key {kid[:16]}" in md
     for fmt in reporting.FORMATS:
         assert not VERDICTS.search(report(db, fmt, keys["a"][2]))

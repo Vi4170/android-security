@@ -574,6 +574,71 @@ Limitations:
 - **Signing adds evidence of tampering, not prevention.** It is not
   tamper-proof.
 
+### External trust anchor (signing on another machine)
+
+The private key does not need to be on the assessment machine. The
+assessment machine needs only the public key and its fingerprint (key ID).
+
+```sh
+# signing machine (the private key never leaves it)
+python -m android_security_lab integrity key generate --dir E:\keys
+python -m android_security_lab integrity key export-public --key E:\keys\ed25519-<id>.key --output F:\lab.pub
+#   note the printed Key ID and carry it separately (paper, phone, a second channel)
+
+# assessment machine: checkpoint the audit chain, unsigned
+python -m android_security_lab integrity checkpoint
+#   copy data\integrity\<time>-checkpoint.json to F:\unsigned.json
+
+# signing machine: sign that file (it reads no database)
+python -m android_security_lab integrity sign-checkpoint F:\unsigned.json --key E:\keys\ed25519-<id>.key --output F:\signed.json
+
+# assessment machine: import the public key against its fingerprint, bring the signed checkpoint back
+python -m android_security_lab integrity key import-public F:\lab.pub --key-id <64-hex key ID>
+copy F:\signed.json data\integrity\<time>-checkpoint-signed.json
+python -m android_security_lab integrity verify T001 --public-key data\trust\ed25519-<id>.pub --key-id <key ID> --require-signature
+python -m android_security_lab apk analyze T001 com.example.app --require-signed-integrity --public-key data\trust\ed25519-<id>.pub --key-id <key ID>
+python -m android_security_lab report T001 --public-key data\trust\ed25519-<id>.pub --key-id <key ID>
+```
+
+**Fingerprint pinning.** `--key-id` pins each `--public-key` to its full
+SHA-256 fingerprint: 64 hex digits, the same `key_id` as Stage 9, computed
+from the raw key rather than the file's bytes. It works on `integrity verify`,
+`integrity checkpoint`, `report` and `apk analyze`. When given, every key file
+must match one of the pinned IDs and every pinned ID must be supplied, or the
+command stops before any device or database access.
+
+A swapped or modified public key file is therefore refused outright, rather
+than quietly becoming the anchor. Without `--key-id` the old behaviour
+remains: the key is trusted as given and reported as "not pinned".
+
+**Import.** `integrity key import-public FILE --key-id ID` refuses a key whose
+fingerprint differs, and refuses a private key. It writes a canonical copy
+(default `data/trust/`, never overwriting, never into `data/evidence/` or
+`data/reports/`). An imported key is **not** trusted automatically: nothing in
+`data/trust/` or `data/keys/` is ever loaded unless you name it with
+`--public-key`.
+
+**Signing elsewhere.** `integrity sign-checkpoint` accepts only a
+well-formed, self-consistent version-1 checkpoint, and turns it into the
+Stage 9 version-2 format (same fields, same Ed25519 signature). It does not
+read the audit log, so the signature means "the key holder approved this
+chain head". The assessment machine still checks the signed checkpoint
+against its own chain, so a checkpoint forged before signing is a
+`CHECKPOINT_MISMATCH`.
+
+**Reports** list the trust anchors supplied (key ID, whether the fingerprint
+was pinned, the file). For each checkpoint they show whether it was "verified
+with the supplied trust anchor", was "supplied, but the signature did not
+verify", or had its key "not supplied". Gated APK evidence records
+`key_fingerprint_pinned`.
+
+**Limitations.** The trust anchor is only as good as the channel the key ID
+came through. The signing machine signs what it is given, and does not
+re-verify the log. Rollback is still revealed only by a newer signed
+checkpoint copy kept off the assessment machine (`--checkpoint`). There are
+no certificates, revocation, key servers or expiry: rotation means passing a
+different `--public-key`/`--key-id`.
+
 ### Signed integrity for APK acquisition (optional policy)
 
 ```sh

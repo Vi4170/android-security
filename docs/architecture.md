@@ -245,6 +245,27 @@ A private key stored on this computer adds nothing against someone who
 controls it. The value of a signature comes from keeping the key, the public
 key and newer signed checkpoints elsewhere.
 
+**Public key on hand != trusted, and the signer need not be here.**
+
+- `signing.trust_anchors(paths, key_ids)` is the only way the CLI builds
+  trusted keys. Each file is loaded with `load_public()`, which refuses
+  private keys. With `--key-id`, every file must match a pinned full
+  fingerprint and every pin must be supplied. `PublicKey.pinned` records
+  which applied.
+- `signing.import_public()` checks a received key against its out-of-band
+  fingerprint before writing a canonical copy. Nothing reads `data/trust/`
+  or `data/keys/` implicitly.
+- `integrity.sign_checkpoint_file()` lets a separate signing machine turn a
+  version-1 checkpoint file into a version-2 one. It reuses `_read_checkpoint`
+  (strict parsing) and the same `_sign`/`_seal` as `write_checkpoint`, and it
+  reads no database.
+
+Verification, and the Stage 10 gate, need only the `PublicKey`, and
+`IntegrityResult`/the APK evidence record whether it was pinned. Reports list
+the supplied anchors and, per checkpoint, whether it was verified with one.
+This is a manually carried anchor, not PKI: no certificates, revocation or
+key discovery.
+
 **Authorized operation != integrity established.** `integrity/policy.py` is
 the explicit APK-acquisition policy. `IntegrityPolicy(require_signed_checkpoint,
 trusted_keys, checkpoints)` accepts only `signing.PublicKey` objects whose

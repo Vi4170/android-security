@@ -75,6 +75,8 @@ class IntegrityResult:
     key_id: str | None = None
     covered: int = 0  # chain positions fixed by that signature-verified checkpoint
     chain_length: int = 0
+    pinned: bool = False  # the trust anchor's fingerprint was pinned (--key-id)
+    pinned: bool = False  # the trust anchor's fingerprint was pinned (--key-id)
 
     def __bool__(self) -> bool:  # only an explicit pass is truthy
         return self.failure is None
@@ -83,14 +85,16 @@ class IntegrityResult:
     def reason(self) -> str:
         """Bounded, key-material-free text for the audit log and the terminal."""
         status = PASSED if self.failure is None else self.failure.value
-        where = (f"; checkpoint={self.checkpoint}; key_id={self.key_id}; covers 1-{self.covered}"
+        where = (f"; checkpoint={self.checkpoint}; key_id={self.key_id} (fingerprint "
+                 f"{'pinned' if self.pinned else 'not pinned'}); covers 1-{self.covered}"
                  f" of {self.chain_length}") if self.checkpoint else ""
         return f"{REASON_PREFIX}{status}; {self.detail[:300]}{where}"
 
     def record(self) -> dict:
         """The evidence block of an acquisition that passed."""
         return {"policy": REQUIRE_SIGNED_CHECKPOINT, "result": PASSED, "checkpoint": self.checkpoint,
-                "key_id": self.key_id, "covered_chain_positions": self.covered,
+                "key_id": self.key_id, "key_fingerprint_pinned": self.pinned,
+                "covered_chain_positions": self.covered,
                 "chain_length": self.chain_length}
 
 
@@ -178,4 +182,4 @@ def _check(store, target_id: str, inventory: dict, policy: IntegrityPolicy) -> I
     if problems := exam.problems(require_signature=True):  # same rule as `integrity verify`
         return fail(Failure.INTEGRITY_PROBLEM, problems[0])
     return IntegrityResult(None, "signed integrity checkpoint verified", best.source,
-                           best.key_id, best.length, chain.length)
+                           best.key_id, best.length, chain.length, keys[best.key_id].pinned)

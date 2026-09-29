@@ -43,6 +43,8 @@ class Examination:
     chain: ChainResult
     saved: list[str]  # EVIDENCE_SAVED records whose file is missing or now differs
     policy_decisions: list[dict] = field(default_factory=list)  # APK integrity policy, audited
+    anchors: list = field(default_factory=list)  # the supplied public keys (signing.PublicKey)
+    anchors: list = field(default_factory=list)  # the supplied public keys (signing.PublicKey)
 
     def linkage(self, item: Item) -> str | None:
         """The audit-chain status of the entry that recorded this evidence's hash."""
@@ -97,7 +99,8 @@ def examine(store: TargetStore, target_ref: str, checkpoints: list[str] = (),
     items = collect(target.target_id, audit)
     decisions = [e for e in audit if (e["reason"] or "").startswith(REASON_PREFIX)
                  and e["action"] in ("AUTHORIZATION_CHECK", "AUTHORIZATION_DENIED")]
-    return Examination(target, items, chain, _saved(items, audit), decisions)
+    anchors = sorted((public_keys or {}).values(), key=lambda k: k.key_id)
+    return Examination(target, items, chain, _saved(items, audit), decisions, anchors)
 
 
 def generate(store: TargetStore, target_ref: str, fmt: str = "markdown",

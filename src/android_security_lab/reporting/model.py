@@ -16,6 +16,7 @@ from .. import __version__
 from ..analysis.manifest import FLAGS
 from ..authorization.store import Target
 from ..integrity import CHAIN_BROKEN, CHAIN_VERIFIED, LEGACY_UNCHAINED, UNVERIFIABLE
+from ..integrity.signing import SIGNATURE_VERIFIED
 from .verify import Item, Status
 
 # Evidence hash (does the file match the hash its audit entry recorded?) and audit linkage
@@ -221,7 +222,7 @@ def integrity_section(exam, used: set[str]) -> Section:
     if exam.saved:
         s.add(Notice("The audit log records evidence files as saved that are now missing or "
                      "different:"), Bullets(exam.saved))
-    s.sections.append(chain_section(exam.chain))
+    s.sections.append(chain_section(exam.chain, exam.anchors))
     s.sections.append(policy_section(exam))
     return s
 
@@ -246,9 +247,11 @@ def acquisition_policy(r: dict) -> str:
     p = r["integrity"]
     if p is None:
         return "none required: acquired without an integrity policy"
+    pinned = {True: ", fingerprint pinned", False: ", fingerprint not pinned"}.get(
+        p.get("key_fingerprint_pinned"), "")
     return (f"{show(p['policy'])}: {show(p['result'])} (checkpoint {show(p['checkpoint'])}, "
-            f"key {show(p['key_id'])}, chain positions 1-{show(p['covered_chain_positions'])} "
-            f"of {show(p['chain_length'])})")
+            f"key {show(p['key_id'])}{pinned}, chain positions "
+            f"1-{show(p['covered_chain_positions'])} of {show(p['chain_length'])})")
 
 
 CHAIN_TEXT = {
@@ -269,7 +272,16 @@ CHECKPOINT_TEXT = {
 }
 
 
-def chain_section(chain) -> Section:
+def anchor_text(c) -> str:
+    """Whether a signed checkpoint was verified with a supplied trust anchor."""
+    if not c.key_id:
+        return "-"
+    if c.signature == SIGNATURE_VERIFIED:
+        return "verified with the supplied trust anchor"
+    return "supplied, but the signature did not verify" if c.key_supplied else "not supplied"
+
+
+def chain_section(chain, anchors=()) -> Section:
     s = Section("Audit Chain")
     s.add(Fields([("Audit chain", chain.status), ("Chained records", str(chain.length)),
                   ("Legacy (unchained) records", str(chain.legacy)),
@@ -281,11 +293,17 @@ def chain_section(chain) -> Section:
         s.add(Bullets(chain.problems + ([f"... and {more} more"] if more else [])))
     if chain.checkpoints:
         s.add(Table(["Checkpoint", "Status", "Chain length", "Created at", "Signature",
-                     "Key ID", "Public key supplied", "Detail"],
+                     "Key ID", "Trust anchor", "Detail"],
                     [[c.source, c.status, opt(c.length, "-"), c.created_at or "-", c.signature,
-                      c.key_id or "-", ("yes" if c.key_supplied else "no") if c.key_id else "-",
+                      c.key_id or "-", anchor_text(c),
                       c.detail if c.signature_detail == "-" else
                       f"{c.detail}; {c.signature_detail}"] for c in chain.checkpoints]))
+    s.add(Para("Trust anchors: the public keys supplied for this report (--public-key). No "
+               "key is trusted otherwise. A pinned fingerprint means the key file's SHA-256 key "
+               "ID matched the --key-id given out of band; the private key is not needed."),
+          table(["Key ID (SHA-256 fingerprint)", "Fingerprint pinned", "Public key file"],
+                [[k.key_id, "yes" if k.pinned else "no", k.source] for k in anchors],
+                "No trust anchor was supplied, so no checkpoint signature was verified."))
     s.add(Para("Checkpoint signatures (Ed25519): SIGNATURE_VERIFIED means the checkpoint was "
                "signed by the private key matching a public key supplied for this report. It "
                "does not show who holds that key, that this computer is trustworthy, that the "

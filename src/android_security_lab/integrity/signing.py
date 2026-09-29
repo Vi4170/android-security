@@ -6,6 +6,11 @@ genuine, or that any evidence is true. Nothing is trusted by default: a verifier
 the public keys it trusts (`--public-key`), and a key found on this computer is never
 trusted just because it is there.
 
+External trust anchor: the private key can live on another (signing) machine. The
+assessment machine holds only a public key file, ideally pinned to the fingerprint (key_id)
+obtained out of band (`--key-id`), so a swapped or modified public key file is refused
+rather than silently becoming the anchor.
+
     key_id    = SHA-256(raw 32-byte Ed25519 public key), hex
     signature = Ed25519(private key, canonical_json(checkpoint payload))
 
@@ -19,6 +24,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +41,7 @@ SIGNED_UNTRUSTED = "SIGNED_UNTRUSTED"
 SIGNATURE_INVALID = "SIGNATURE_INVALID"
 SIGNATURE_VERIFIED = "SIGNATURE_VERIFIED"
 SIGNATURE_UNVERIFIABLE = "UNVERIFIABLE"
+KEY_ID_RE = re.compile(r"[0-9a-f]{64}")
 
 _BINARY = getattr(os, "O_BINARY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -92,6 +99,7 @@ class PublicKey:
     key_id: str
     raw: bytes
     source: str
+    pinned: bool = False  # its key_id matched a fingerprint the user gave (--key-id)
 
     def pem(self) -> bytes:
         ed25519, serialization, *_ = _crypto()
@@ -131,7 +139,18 @@ def load_private(path: Path, allow_open_permissions: bool = False) -> Signer:
     return Signer(private, str(path))
 
 
-def load_public(path: Path) -> PublicKey:
+def parse_key_id(text) -> str:
+    """A full key fingerprint: 64 hex digits (case-insensitive), returned lowercase."""
+    kid = text.strip().lower() if isinstance(text, str) else None
+    if kid is None or not KEY_ID_RE.fullmatch(kid):
+        raise SigningError("a key ID is the full 64-hex-digit SHA-256 fingerprint of a key")
+    return kid
+
+
+def load_public(path: Path, expected_key_id: str | None = None) -> PublicKey:
+    """An Ed25519 public key; with `expected_key_id`, refused unless its fingerprint
+    matches exactly (and then marked pinned)."""
+    expected = None if expected_key_id is None else parse_key_id(expected_key_id)
     ed25519, serialization, _, unsupported = _crypto()
     data, _ = _read_key_file(Path(path))
     if b"PRIVATE KEY" in data:
@@ -143,7 +162,43 @@ def load_public(path: Path) -> PublicKey:
     if not isinstance(public, ed25519.Ed25519PublicKey):
         raise SigningError(f"{path} is not an Ed25519 public key")
     raw = public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return PublicKey(key_id(raw), raw, str(path))
+    kid = key_id(raw)
+    if expected is not None and kid != expected:
+        raise SigningError(f"public key {path} has key ID {kid}, not the expected {expected}; "
+                           "refusing it as a trust anchor")
+    return PublicKey(kid, raw, str(path), pinned=expected is not None)
+
+
+def trust_anchors(paths=(), key_ids=()) -> dict[str, PublicKey]:
+    """{key_id: PublicKey} for the public key files the user named. With key IDs, every file
+    must have one of them and every key ID must be supplied by a file: both, exactly."""
+    pins = {parse_key_id(k) for k in key_ids or ()}
+    if pins and not paths:
+        raise SigningError("--key-id pins the fingerprint of a --public-key; none was given")
+    keys = {}
+    for path in paths or ():
+        key = load_public(path)
+        if pins:
+            if key.key_id not in pins:
+                raise SigningError(f"public key {path} has key ID {key.key_id}, which is not a "
+                                   "pinned --key-id; refusing it as a trust anchor")
+            key = PublicKey(key.key_id, key.raw, key.source, pinned=True)
+        keys[key.key_id] = key
+    if missing := sorted(pins - set(keys)):
+        raise SigningError(f"no --public-key has the pinned key ID {missing[0]}")
+    return keys
+
+
+def import_public(path: Path, expected_key_id: str, output: Path | None = None) -> tuple:
+    """(PublicKey, written path): check an externally supplied public key against the
+    fingerprint obtained out of band, and keep a canonical copy (never overwriting). The copy
+    is trusted by nothing until it is named with --public-key."""
+    key = load_public(path, expected_key_id)
+    output = Path(output) if output else config.data_dir() / "trust" / f"ed25519-{key.key_id[:16]}.pub"
+    _refuse_evidence_area(output.parent)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    _write_new(output, key.pem(), 0o644)
+    return key, output
 
 
 def _refuse_evidence_area(folder: Path) -> None:

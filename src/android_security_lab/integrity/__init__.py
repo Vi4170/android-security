@@ -346,16 +346,40 @@ def write_checkpoint(result: ChainResult, now: datetime, signer=None) -> Path:
             "genesis": GENESIS, "chain_length": result.length, "chain_head": result.head,
             "legacy_records": result.legacy, "legacy_digest": result.legacy_digest,
             "created_at": now.astimezone(timezone.utc).isoformat("T", "microseconds")}
-    if signer is not None:
-        body.update(version=2, key_id=signer.key_id, signature_algorithm=signing.ALGORITHM)
-    body = _seal(body)
-    if signer is not None:  # signed last, over exactly the sealed payload
-        body["signature"] = signing.encode_signature(signer.sign(canonical_json(payload(body))))
     folder = checkpoint_dir()
     folder.mkdir(parents=True, exist_ok=True)
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    path = folder / f"{stamp}-checkpoint.json"
+    return _write(_sign(body, signer), folder / f"{stamp}-checkpoint.json")
+
+
+def _sign(body: dict, signer) -> dict:
+    """Seal a version-1 body, or make it version 2 and sign it when a Signer is given."""
+    if signer is not None:
+        body = {**body, "version": 2, "key_id": signer.key_id,
+                "signature_algorithm": signing.ALGORITHM}
+    body = _seal(body)
+    if signer is not None:  # signed last, over exactly the sealed payload
+        body["signature"] = signing.encode_signature(signer.sign(canonical_json(payload(body))))
+    return body
+
+
+def _write(body: dict, path: Path) -> Path:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, 0o600)
     with os.fdopen(fd, "w", encoding="ascii", newline="\n") as fh:
         fh.write(json.dumps(body, indent=2, sort_keys=True) + "\n")
     return path
+
+
+def sign_checkpoint_file(source: Path, signer, output: Path) -> Path:
+    """On a separate signing machine: sign an unsigned (version-1) checkpoint file made on
+    the assessment machine, writing a new version-2 file. No audit log is read, so the
+    signature attests only that the key holder approved this chain head; the assessment
+    machine still checks it against its own chain. Anything but a well-formed,
+    self-consistent version-1 checkpoint is refused, and nothing is overwritten."""
+    body = _read_checkpoint(Path(source), str(source))
+    if isinstance(body, Checkpoint):
+        raise CheckpointRefused(f"not a valid checkpoint ({body.detail}); nothing signed")
+    if body["version"] != 1:
+        raise CheckpointRefused("the checkpoint is already signed; sign the unsigned one")
+    return _write(_sign({k: body[k] for k in V1_FIELDS - {"checkpoint_sha256"}}, signer),
+                  Path(output))

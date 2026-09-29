@@ -298,13 +298,13 @@ def _print_network_security(reference: str, f: dict) -> None:
 
 def cmd_apk_analyze(args: argparse.Namespace) -> int:
     policy = None
-    if (args.public_key or args.checkpoint) and not args.require_signed_integrity:
-        print("error: --public-key and --checkpoint apply only with "
+    if (args.public_key or args.checkpoint or args.key_id) and not args.require_signed_integrity:
+        print("error: --public-key, --key-id and --checkpoint apply only with "
               "--require-signed-integrity", file=sys.stderr)
         return EXIT_ERROR
     if args.require_signed_integrity:
         try:  # loaded before any device or database access; a bad key stops everything
-            keys = tuple(_public_keys(args.public_key).values())
+            keys = tuple(_public_keys(args.public_key, args.key_id).values())
         except (signing.SigningError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             print("Nothing was collected.", file=sys.stderr)
@@ -328,7 +328,9 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
             ("Remote APK", apk["remote_path"]),
             ("Integrity policy", "none required" if record["integrity"] is None else
              f"{record['integrity']['policy']}: {record['integrity']['result']} (key "
-             f"{record['integrity']['key_id'][:16]}, chain positions "
+             f"{record['integrity']['key_id'][:16]}, fingerprint "
+             f"{'pinned' if record['integrity'].get('key_fingerprint_pinned') else 'not pinned'}"
+             f", chain positions "
              f"1-{record['integrity']['covered_chain_positions']})"),
             ("APK SHA-256", _plain(apk["sha256"])),
             ("APK size", _plain(apk["size"])),
@@ -392,7 +394,7 @@ def _summary(exam, require_signature: bool = False) -> None:
 def cmd_report(args: argparse.Namespace) -> int:
     now = utcnow()
     try:
-        keys = _public_keys(args.public_key)
+        keys = _public_keys(args.public_key, args.key_id)
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
             exam, text = reporting.generate(store, args.target_id, args.format, now, keys)
         path = reporting.save(text, exam.target.target_id, args.format, now, args.output)
@@ -405,22 +407,23 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _public_keys(paths: list[str] | None) -> dict:
-    """{key_id: PublicKey} for the public keys the user explicitly trusts."""
-    keys = [signing.load_public(p) for p in paths or []]
-    return {k.key_id: k for k in keys}
+def _public_keys(paths: list[str] | None, key_ids: list[str] | None = None) -> dict:
+    """{key_id: PublicKey} for the public keys the user explicitly trusts, each pinned to a
+    --key-id fingerprint when any is given."""
+    return signing.trust_anchors(paths or (), key_ids or ())
 
 
 def cmd_integrity_verify(args: argparse.Namespace) -> int:
     try:
-        keys = _public_keys(args.public_key)
+        keys = _public_keys(args.public_key, args.key_id)
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
             exam = reporting.examine(store, args.target_id, args.checkpoint or [], keys)
     except (TargetError, signing.SigningError, sqlite3.Error, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     for k in keys.values():
-        print(f"trusted public key {k.key_id} ({k.source})")
+        print(f"trusted public key {k.key_id} ({k.source}; fingerprint "
+              f"{'pinned' if k.pinned else 'not pinned'})")
     for c in exam.chain.checkpoints:
         signed = "" if c.signature == "-" else f"; signature {c.signature} ({c.signature_detail})"
         print(f"checkpoint {c.source}: {c.status} ({c.detail}){signed}")
@@ -440,7 +443,7 @@ def cmd_integrity_checkpoint(args: argparse.Namespace) -> int:
         if args.sign or args.key:
             signer = signing.load_private(args.key or signing.default_private_key(),
                                           args.allow_open_key_permissions)
-        keys = _public_keys(args.public_key)
+        keys = _public_keys(args.public_key, args.key_id)
         if signer:  # this key's own earlier checkpoints are checked with it too
             keys[signer.key_id] = signer.public
         with TargetStore(args.db or config.targets_db(), readonly=True) as store:
@@ -479,6 +482,34 @@ def cmd_key_generate(args: argparse.Namespace) -> int:
               "keep it in a folder only you can read.")
     print("Export the public key and store it away from this computer; verifiers trust only "
           "the public keys they are given.")
+    return 0
+
+
+def cmd_key_import_public(args: argparse.Namespace) -> int:
+    try:
+        key, path = signing.import_public(Path(args.file), args.key_id,
+                                          Path(args.output) if args.output else None)
+    except (signing.SigningError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Key ID:      {key.key_id}  (matches the expected fingerprint)")
+    print(f"Public key:  {path}")
+    print("It is not trusted automatically. Use it with: --public-key "
+          f"{path} --key-id {key.key_id}")
+    return 0
+
+
+def cmd_sign_checkpoint(args: argparse.Namespace) -> int:
+    try:
+        signer = signing.load_private(args.key or signing.default_private_key(),
+                                      args.allow_open_key_permissions)
+        path = integrity.sign_checkpoint_file(Path(args.file), signer, Path(args.output))
+    except (signing.SigningError, integrity.CheckpointRefused, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Signed checkpoint written to {path}")
+    print(f"Signed with key {signer.key_id} (Ed25519)")
+    print("Copy it to the assessment machine's data/integrity/ (or pass it with --checkpoint).")
     return 0
 
 
@@ -774,6 +805,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="trusted Ed25519 public key (PEM) for "
                                "--require-signed-integrity; repeatable. No key is trusted "
                                "otherwise, and a private key is refused")
+    aanalyze.add_argument("--key-id", action="append", metavar="HEX",
+                          help="pin a --public-key to its SHA-256 fingerprint (64 hex digits, obtained out "
+                          "of band); a key file with another fingerprint is refused; repeatable")
     aanalyze.add_argument("--checkpoint", action="append", metavar="FILE",
                           help="also check against this checkpoint file (e.g. a signed copy "
                                "kept elsewhere, to detect rollback); repeatable")
@@ -796,6 +830,9 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--public-key", action="append", metavar="FILE",
                      help="trust this Ed25519 public key (PEM) when showing checkpoint "
                           "signatures; repeatable")
+    rep.add_argument("--key-id", action="append", metavar="HEX",
+                          help="pin a --public-key to its SHA-256 fingerprint (64 hex digits, obtained out "
+                          "of band); a key file with another fingerprint is refused; repeatable")
     rep.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     rep.set_defaults(func=cmd_report)
 
@@ -821,6 +858,9 @@ def build_parser() -> argparse.ArgumentParser:
     iverify.add_argument("--require-signature", action="store_true",
                          help="also fail (exit 4) unless every evidence entry is covered by a "
                               "checkpoint whose signature verified with a --public-key")
+    iverify.add_argument("--key-id", action="append", metavar="HEX",
+                          help="pin a --public-key to its SHA-256 fingerprint (64 hex digits, obtained out "
+                          "of band); a key file with another fingerprint is refused; repeatable")
     iverify.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     iverify.set_defaults(func=cmd_integrity_verify)
     icheck = isub.add_parser(
@@ -838,8 +878,26 @@ def build_parser() -> argparse.ArgumentParser:
     icheck.add_argument("--public-key", action="append", metavar="FILE",
                         help="also check existing checkpoints signed by this trusted public "
                              "key; any invalid signature refuses the new checkpoint")
+    icheck.add_argument("--key-id", action="append", metavar="HEX",
+                          help="pin a --public-key to its SHA-256 fingerprint (64 hex digits, obtained out "
+                          "of band); a key file with another fingerprint is refused; repeatable")
     icheck.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     icheck.set_defaults(func=cmd_integrity_checkpoint)
+
+    isign = isub.add_parser(
+        "sign-checkpoint", help="sign an unsigned checkpoint file (on a signing machine)",
+        description="Sign a version-1 checkpoint file made by `integrity checkpoint` on the "
+                    "assessment machine, writing a new signed (version-2) file. Reads no "
+                    "database: the signature attests only that the key holder approved that "
+                    "chain head; the assessment machine checks it against its own chain. The "
+                    "private key never needs to be on the assessment machine.")
+    isign.add_argument("file", help="unsigned checkpoint file")
+    isign.add_argument("--output", required=True, metavar="FILE", help="new file to write")
+    isign.add_argument("--key", metavar="FILE",
+                       help="private key (default: the only key in data/keys/)")
+    isign.add_argument("--allow-open-key-permissions", action="store_true",
+                       help="POSIX: use a private key that other users can read")
+    isign.set_defaults(func=cmd_sign_checkpoint)
 
     ikey = isub.add_parser(
         "key", help="checkpoint signing keys (Ed25519; needs the 'signing' extra)",
@@ -852,6 +910,19 @@ def build_parser() -> argparse.ArgumentParser:
     kgen.add_argument("--dir", help="where to write it (default: data/keys/; never inside "
                                     "data/evidence/ or data/reports/)")
     kgen.set_defaults(func=cmd_key_generate)
+    kimp = ksub.add_parser(
+        "import-public", help="check an external public key against its fingerprint and keep it",
+        description="On the assessment machine: check a public key file received from the "
+                    "signing machine against the key ID (fingerprint) obtained out of band, "
+                    "and keep a copy (default data/trust/). Refused unless the fingerprint "
+                    "matches exactly. The copy is not trusted automatically: pass it with "
+                    "--public-key and --key-id. No private key is needed or accepted.")
+    kimp.add_argument("file", help="the public key file (PEM)")
+    kimp.add_argument("--key-id", required=True, metavar="HEX",
+                      help="expected SHA-256 fingerprint (64 hex digits)")
+    kimp.add_argument("--output", metavar="FILE", help="new file to write (default: "
+                                                       "data/trust/ed25519-<id>.pub)")
+    kimp.set_defaults(func=cmd_key_import_public)
     kexp = ksub.add_parser("export-public", help="write or print the public key and its ID")
     kexp.add_argument("--key", metavar="FILE",
                       help="private key (default: the only key in data/keys/)")
