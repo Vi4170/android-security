@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import config, integrity
 from ..authorization.store import Target, TargetStore
 from ..integrity import CHAIN_VERIFIED, LEGACY_UNCHAINED, ChainResult, signing
+from ..integrity.policy import REASON_PREFIX
 from .model import build
 from .render import RENDERERS, SUFFIXES
 from .verify import MAX_AUDIT_ENTRIES, Item, Status, collect
@@ -41,6 +42,7 @@ class Examination:
     items: list[Item]
     chain: ChainResult
     saved: list[str]  # EVIDENCE_SAVED records whose file is missing or now differs
+    policy_decisions: list[dict] = field(default_factory=list)  # APK integrity policy, audited
 
     def linkage(self, item: Item) -> str | None:
         """The audit-chain status of the entry that recorded this evidence's hash."""
@@ -93,7 +95,9 @@ def examine(store: TargetStore, target_ref: str, checkpoints: list[str] = (),
     chain = integrity.verify_chain(store, integrity.load_checkpoints(checkpoints), public_keys)
     audit = store.audit_entries(target.target_id, limit=MAX_AUDIT_ENTRIES)
     items = collect(target.target_id, audit)
-    return Examination(target, items, chain, _saved(items, audit))
+    decisions = [e for e in audit if (e["reason"] or "").startswith(REASON_PREFIX)
+                 and e["action"] in ("AUTHORIZATION_CHECK", "AUTHORIZATION_DENIED")]
+    return Examination(target, items, chain, _saved(items, audit), decisions)
 
 
 def generate(store: TargetStore, target_ref: str, fmt: str = "markdown",

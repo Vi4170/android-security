@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import __version__, config, integrity, reporting
 from .integrity import signing
+from .integrity.policy import IntegrityPolicy
 from .authorization import (
     MAX_AUTHORIZATION,
     Operation,
@@ -296,8 +297,22 @@ def _print_network_security(reference: str, f: dict) -> None:
 
 
 def cmd_apk_analyze(args: argparse.Namespace) -> int:
+    policy = None
+    if (args.public_key or args.checkpoint) and not args.require_signed_integrity:
+        print("error: --public-key and --checkpoint apply only with "
+              "--require-signed-integrity", file=sys.stderr)
+        return EXIT_ERROR
+    if args.require_signed_integrity:
+        try:  # loaded before any device or database access; a bad key stops everything
+            keys = tuple(_public_keys(args.public_key).values())
+        except (signing.SigningError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            print("Nothing was collected.", file=sys.stderr)
+            return EXIT_ERROR
+        policy = IntegrityPolicy(True, keys, tuple(args.checkpoint or ()))
     acquired = _acquire(args, Operation.APK_ANALYSIS,
-                        lambda session: analyze_apk(session, args.package, keep=not args.no_save))
+                        lambda session: analyze_apk(session, args.package,
+                                                    keep=not args.no_save, integrity=policy))
     if isinstance(acquired, int):
         return acquired
     evidence, saved = acquired
@@ -311,6 +326,10 @@ def cmd_apk_analyze(args: argparse.Namespace) -> int:
             ("Package", record["package"]),
             ("Inventory", f"{record['inventory']['file']}  sha256={record['inventory']['sha256']}"),
             ("Remote APK", apk["remote_path"]),
+            ("Integrity policy", "none required" if record["integrity"] is None else
+             f"{record['integrity']['policy']}: {record['integrity']['result']} (key "
+             f"{record['integrity']['key_id'][:16]}, chain positions "
+             f"1-{record['integrity']['covered_chain_positions']})"),
             ("APK SHA-256", _plain(apk["sha256"])),
             ("APK size", _plain(apk["size"])),
             ("APK kept at", _plain(apk["local_path"] or "(not kept: --no-save or invalid)")),
@@ -735,15 +754,29 @@ def build_parser() -> argparse.ArgumentParser:
                     "hours old); the APK path comes from that inventory, never from you. "
                     "Only `adb pull` of that one base APK is run; nothing on the device is "
                     "changed and nothing from the APK is executed. The APK and a hashed "
-                    "(SHA-256) record are saved under data/evidence/. Exit codes: 0 analysed, "
-                    "1 error, failed analysis or manifest/package mismatch, 2 adb not found, "
-                    "3 denied.")
+                    "(SHA-256) record are saved under data/evidence/. With "
+                    "--require-signed-integrity, nothing is pulled unless the audit chain is "
+                    "intact and the inventory and all of the target's evidence are covered by "
+                    "a checkpoint signed by a key given with --public-key. Exit codes: 0 "
+                    "analysed, 1 error, failed analysis or manifest/package mismatch, 2 adb "
+                    "not found, 3 denied (including by the integrity policy).")
     aanalyze.add_argument("target_id", help="target ID, e.g. T001")
     aanalyze.add_argument("package", help="package name as listed by `package list`")
     aanalyze.add_argument("--db", help=f"target database (default: {config.targets_db()})")
     aanalyze.add_argument("--json", action="store_true", help="machine-readable output")
     aanalyze.add_argument("--no-save", action="store_true",
                           help="keep neither the APK nor an evidence file")
+    aanalyze.add_argument("--require-signed-integrity", action="store_true",
+                          help="deny the pull unless a checkpoint signed by a --public-key "
+                               "covers an intact audit chain, the inventory and all of the "
+                               "target's evidence")
+    aanalyze.add_argument("--public-key", action="append", metavar="FILE",
+                          help="trusted Ed25519 public key (PEM) for "
+                               "--require-signed-integrity; repeatable. No key is trusted "
+                               "otherwise, and a private key is refused")
+    aanalyze.add_argument("--checkpoint", action="append", metavar="FILE",
+                          help="also check against this checkpoint file (e.g. a signed copy "
+                               "kept elsewhere, to detect rollback); repeatable")
     aanalyze.set_defaults(func=cmd_apk_analyze, serial=None)
 
     rep = sub.add_parser(

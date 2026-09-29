@@ -36,7 +36,7 @@ NAME_RE = re.compile(r"(\d{8}T\d{12}Z)-(device-info|packages|apk-analysis)\.json
 SHA_RE = re.compile(r"(?:^|; )sha256=([0-9a-f]{64})(?=;|$)")
 ACTIONS = {"device-info": "DEVICE_INFO_COLLECTED", "packages": "PACKAGES_ENUMERATED",
            "apk-analysis": "APK_ANALYZED"}
-RENDERED_SCHEMAS = {"device-info": {1}, "packages": {1}, "apk-analysis": {5}}
+RENDERED_SCHEMAS = {"device-info": {1}, "packages": {1}, "apk-analysis": {5, 6}}
 _BINARY = getattr(os, "O_BINARY", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 

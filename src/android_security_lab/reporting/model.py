@@ -222,7 +222,33 @@ def integrity_section(exam, used: set[str]) -> Section:
         s.add(Notice("The audit log records evidence files as saved that are now missing or "
                      "different:"), Bullets(exam.saved))
     s.sections.append(chain_section(exam.chain))
+    s.sections.append(policy_section(exam))
     return s
+
+
+def policy_section(exam) -> Section:
+    s = Section("APK Acquisition Integrity Policy")
+    s.add(Para("With `apk analyze --require-signed-integrity`, an APK is pulled only if the "
+               "audit chain is intact and the package inventory, and every other evidence file "
+               "of the target, is covered by a checkpoint whose Ed25519 signature verified with "
+               "an explicitly supplied public key. Each decision is recorded in the audit log "
+               "before the APK is pulled, or instead of pulling it. Listed as recorded; the "
+               "audit entries themselves are covered by the Audit Chain status above."),
+          table(["Time", "Decision", "Recorded reason"],
+                [[e["timestamp"], e["result"], e["reason"]] for e in exam.policy_decisions],
+                "No APK acquisition for this target has been subject to an integrity policy."))
+    return s
+
+
+def acquisition_policy(r: dict) -> str:
+    if "integrity" not in r:
+        return f"not recorded (evidence schema {show(r.get('schema'))})"
+    p = r["integrity"]
+    if p is None:
+        return "none required: acquired without an integrity policy"
+    return (f"{show(p['policy'])}: {show(p['result'])} (checkpoint {show(p['checkpoint'])}, "
+            f"key {show(p['key_id'])}, chain positions 1-{show(p['covered_chain_positions'])} "
+            f"of {show(p['chain_length'])})")
 
 
 CHAIN_TEXT = {
@@ -546,6 +572,7 @@ def apk_section(s: Section, r: dict) -> None:
                   ("Package", show(r["package"])),
                   ("Inventory used", f"{show(inv['file'])} (SHA-256 {show(inv['sha256'])}, "
                                      f"collected {show(inv['collected_at'])})"),
+                  ("Acquisition integrity policy", acquisition_policy(r)),
                   ("Remote APK path", show(apk["remote_path"])),
                   ("APK SHA-256", opt(apk["sha256"], "not recorded")),
                   ("APK size (bytes)", opt(apk["size"], "not recorded")),

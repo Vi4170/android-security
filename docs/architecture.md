@@ -164,7 +164,9 @@ Inheritance is recorded as `inherits_from`, and never merged into the
 declared values. It stores no pin values, loads no certificates, and makes
 no connections. The binary XML parser now keeps element text, capped at
 MAX_TEXT per document. Evidence schema 5 adds this configuration and uses
-the `not_declared` spelling everywhere.
+the `not_declared` spelling everywhere. Schema 6 adds `integrity`: `null`, or
+the integrity policy the acquisition passed (see `integrity/policy.py` below).
+Reports render schemas 5 and 6.
 
 **APK analysis != APK execution.** `analysis/manifest.py` reads one bounded
 ZIP member into memory and decodes it with a bounds-checked AXML parser.
@@ -242,6 +244,41 @@ version-1 or version-2 fields.
 A private key stored on this computer adds nothing against someone who
 controls it. The value of a signature comes from keeping the key, the public
 key and newer signed checkpoints elsewhere.
+
+**Authorized operation != integrity established.** `integrity/policy.py` is
+the explicit APK-acquisition policy. `IntegrityPolicy(require_signed_checkpoint,
+trusted_keys, checkpoints)` accepts only `signing.PublicKey` objects whose
+`key_id` is the SHA-256 of their bytes. `check()` is pure and read-only. It
+reuses `reporting.examine()` (`verify_chain` plus `signing.check`, the same
+examination `integrity verify` uses) and adds no cryptography of its own.
+
+It returns an `IntegrityResult`: either a pass, or one precise `Failure`
+state. Any exception becomes `VERIFICATION_ERROR`, and calling it without a
+requirement never passes.
+
+`DeviceSession.pull_apk(package, *, integrity=...)` runs it after the
+inventory and path checks and before creating the work directory and running
+`adb pull`. It is keyword-only and takes a policy, never a path.
+
+- A failure is audited through `record_decision()` as `AUTHORIZATION_DENIED`
+  and raised as `IntegrityDenied` (a subclass of `AuthorizationDenied`,
+  carrying the `IntegrityResult`).
+- A pass is audited as `AUTHORIZATION_CHECK`. The session's TTL is checked
+  again before the pull.
+
+The gate verifies the chain as it stands, including the session's own
+authorization record, before appending its decision. Coverage is required
+only for evidence (the inventory the path came from, and all of the target's
+evidence files), never for records appended after the checkpoint. So there
+is no circular dependency.
+
+It binds to the exact inventory file and hash `find_package()` used. It does
+not lock the database or files, and does not protect against a whole-machine
+rollback unless a newer checkpoint copy kept elsewhere is supplied.
+`tests/test_boundaries.py` already confines `integrity/` to no device,
+session, gate, process or network imports. `tests/test_apk_integrity.py`
+covers each failure state and the ordering: authorization and inventory
+failures never reach the gate, and gate failures never reach `adb pull`.
 
 `scripts/push_state.py` classifies whether a commit can be pushed as a plain
 fast-forward. It never fetches or pushes.

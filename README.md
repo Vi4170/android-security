@@ -574,6 +574,117 @@ Limitations:
 - **Signing adds evidence of tampering, not prevention.** It is not
   tamper-proof.
 
+### Signed integrity for APK acquisition (optional policy)
+
+```sh
+python -m android_security_lab package list T001
+python -m android_security_lab integrity checkpoint --key E:\keys\lab.key
+python -m android_security_lab apk analyze T001 com.example.app --require-signed-integrity --public-key E:\keys\lab.pub
+python -m android_security_lab apk analyze T001 com.example.app --require-signed-integrity --public-key E:\keys\lab.pub --checkpoint E:\keys\newest-checkpoint.json
+```
+
+**Why.** Stage 9 can *report* whether evidence is covered by a signed
+checkpoint. The APK path to pull comes from the package inventory evidence.
+With `--require-signed-integrity`, that path is used only if its provenance is
+covered by a signed checkpoint. If the integrity state the policy requires
+cannot be established, nothing is pulled.
+
+**When it applies.** Only when you pass the flag. Without it, `apk analyze`
+behaves exactly as before, and the evidence records `"integrity": null`.
+`integrity verify`, `integrity checkpoint` and `report` are unchanged and never
+need a key to read evidence. No key is generated, and none is picked up from
+`data/keys/`.
+
+**Order of checks.** Every earlier check still comes first and still denies
+on its own:
+
+```
+target authorized, unexpired, apk_analysis in scope, device identity matches   (session)
+  -> package in the newest, verified, audited, fresh, same-device inventory      (inventory)
+  -> APK path rules                                                              (path)
+  -> integrity policy                                                            (this stage)
+  -> adb pull
+```
+
+The policy `require_signed_checkpoint` passes only if all of these hold:
+
+- at least one trusted public key was given with `--public-key`;
+- `cryptography` is available;
+- no checkpoint is malformed or disagrees with the log;
+- the whole audit chain is `CHAIN_VERIFIED`;
+- no checkpoint has an invalid or unverifiable signature;
+- a checkpoint is `MATCHED` and `SIGNATURE_VERIFIED` with one of those keys;
+- the inventory the path came from, and every other evidence file of the
+  target, is `VERIFIED`, chain-linked, and within that checkpoint's chain
+  positions.
+
+`SIGNED_UNTRUSTED`, `UNSIGNED` and `UNVERIFIABLE` never satisfy it. A
+signature that verifies never excuses a broken chain.
+
+**What a denial means.** Nothing is pulled, no work directory is created, and
+the command exits `3`. The denial is audited as `AUTHORIZATION_DENIED` with a
+bounded reason, `integrity policy require_signed_checkpoint: <STATE>; ...`,
+that holds the checkpoint name, key ID and chain positions, never key
+material. The states are:
+
+| State | Meaning |
+| --- | --- |
+| `MISSING_PUBLIC_KEY` | `--require-signed-integrity` without `--public-key` |
+| `CRYPTO_UNAVAILABLE` | `cryptography` is missing, so no signature can be verified |
+| `CHECKPOINT_MALFORMED` | a checkpoint is unreadable or its own hash does not match |
+| `CHECKPOINT_MISMATCH` | a checkpoint disagrees with the log: truncation, rollback below it, another database state |
+| `CHAIN_BROKEN` / `CHAIN_UNVERIFIABLE` | the audit chain did not verify |
+| `SIGNATURE_INVALID` | a checkpoint's signature does not verify, including a relabelled key ID |
+| `NO_CHECKPOINT` / `UNSIGNED` | no checkpoint, or none is signed |
+| `SIGNED_UNTRUSTED` | signed, but not by any supplied key (a wrong key) |
+| `EVIDENCE_MISMATCH` | evidence hash mismatch, a saved file missing or changed, or the inventory differs from the one the path came from |
+| `AUDIT_MISMATCH` | evidence whose hash no audit entry records |
+| `NOT_COVERED` | the inventory or other evidence is newer than the signed checkpoint |
+| `VERIFICATION_ERROR` | verification raised an error (fail closed) |
+| `INTEGRITY_PROBLEM` | anything else `integrity verify --require-signature` reports |
+
+A pass is audited as `AUTHORIZATION_CHECK` with `PASSED`, before the pull.
+The APK evidence (schema 6) records the policy, checkpoint, key ID and chain
+positions in `integrity`. Reports show this per analysis, plus every audited
+policy decision.
+
+**Ordering and circularity.** The session's own authorization check is
+written before the gate runs. The gate's decision is written after it has
+verified the chain. Records after the checkpoint must be correctly chained
+but need not be covered, so the check never depends on a record it writes
+itself.
+
+**Workflow consequence.** Each saved analysis is new evidence that no
+checkpoint covers yet. Sign a new checkpoint before the next gated
+acquisition; until then, it is denied with `NOT_COVERED`.
+
+**Trusted key.** It is only a public key you pass explicitly. A private key
+given as `--public-key` is refused, as is a key whose `key_id` is not the
+SHA-256 of its bytes. A key that cannot be loaded (including without
+`cryptography`) stops the command before any device or database access.
+
+Verification needs only the public key. The private key is used only by
+`integrity checkpoint` to sign. Key rotation works as in Stage 9: pass the
+public keys you trust (repeatable). Checkpoints signed by a key you did not
+pass count as `SIGNED_UNTRUSTED`, and nothing rotates trust automatically.
+
+Limitations:
+
+- **A local key is not an external trust anchor.** If the private key is on
+  this computer, anyone who controls it can sign whatever they write. The
+  policy then shows only consistency with that key.
+- **Rollback.** Restoring an older database together with its older
+  checkpoints, and deleting newer ones, passes locally. Only a newer
+  checkpoint copy kept elsewhere reveals it: pass it with `--checkpoint`.
+- **Snapshot, not a lock.** The gate verifies the state at one moment. It is
+  bound to the exact inventory file and hash the path came from, and the path
+  is fixed in memory before the pull. Nothing locks the database or files
+  against a concurrent writer.
+- **Evidence created after the pull** is new and uncovered by definition.
+- **A signed checkpoint is not proof that the device was honest**, that the
+  APK is genuine, or that the computer is trustworthy. Tamper-evident is not
+  tamper-proof.
+
 ## Layout
 
 See [docs/architecture.md](docs/architecture.md).

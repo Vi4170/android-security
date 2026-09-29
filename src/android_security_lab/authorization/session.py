@@ -28,6 +28,8 @@ from types import MappingProxyType
 from .. import config
 from ..device import Device, find_adb, list_devices
 from ..device.adb import run_adb
+from ..integrity import policy as integrity_policy
+from ..integrity.policy import IntegrityPolicy, IntegrityResult
 from .gate import AuthorizationResult, Decision, authorize_operation, record_decision
 from .inventory import InventoryError, apk_path_problem, find_package
 from .store import Operation, Status, Target, TargetError, TargetStore, require_aware, utcnow
@@ -69,6 +71,14 @@ class AuthorizationDenied(Exception):
         self.result = result
 
 
+class IntegrityDenied(AuthorizationDenied):
+    """The integrity policy did not hold; `.integrity` has the precise failure."""
+
+    def __init__(self, result: AuthorizationResult, integrity: IntegrityResult):
+        super().__init__(result)
+        self.integrity = integrity
+
+
 class UnsupportedOperation(ValueError):
     """A command outside the session's allowlist was requested."""
 
@@ -88,6 +98,7 @@ class AcquiredApk:
     local: Path
     workdir: Path
     acquired_at: datetime
+    integrity: dict | None = None  # the policy that passed, or None if none was required
 
     def __enter__(self) -> AcquiredApk:
         return self
@@ -134,12 +145,18 @@ class DeviceSession:
             raise UnsupportedOperation(f"package listing {which!r} is not on the allowlist")
         return self._run(*PM_LISTS[which])
 
-    def pull_apk(self, package: str) -> AcquiredApk:
+    def pull_apk(self, package: str, *,
+                 integrity: IntegrityPolicy | None = None) -> AcquiredApk:
         """Pull the APK of an inventoried `package` (apk_analysis only) into a fresh private
         work directory. There is no path parameter: the remote path is the one the trusted
         package inventory records (see authorization.inventory), and must pass
         apk_path_problem(). Use as `with session.pull_apk(name) as apk:`; the work
         directory is removed on exit. A denial is audited and raised as AuthorizationDenied.
+
+        Order: session authorization (at open) -> trusted inventory -> path rules ->
+        `integrity` policy, if it requires anything -> adb pull. The integrity check reads
+        the audit chain before its own decision is recorded; an IntegrityDenied means
+        nothing was pulled and no work directory was made.
         """
         if self.operation is not Operation.APK_ANALYSIS:
             raise UnsupportedOperation(f"pull is not permitted for {self.operation.value}")
@@ -153,6 +170,18 @@ class DeviceSession:
         if problem := apk_path_problem(remote):  # find_package checked; never rely on one check
             raise _deny(self.store, now, self.target.target_id, self.operation, problem,
                         self.target)
+        passed = None
+        if integrity is not None and integrity.require_signed_checkpoint:
+            result = integrity_policy.check(self.store, self.target.target_id, provenance,
+                                            integrity)
+            if not result:
+                raise IntegrityDenied(record_decision(
+                    self.store, now, self.target.target_id, self.operation.value,
+                    Decision.DENIED, result.reason, self.target), result)
+            record_decision(self.store, now, self.target.target_id, self.operation.value,
+                            Decision.AUTHORIZED, result.reason, self.target)
+            passed = result.record()
+            self.now()  # verification took time: the session must still be valid to pull
         work = config.data_dir() / "work"
         work.mkdir(parents=True, exist_ok=True)
         workdir = Path(tempfile.mkdtemp(prefix="apk-", dir=work))  # new, private (0700)
@@ -164,7 +193,7 @@ class DeviceSession:
         except BaseException:
             shutil.rmtree(workdir, ignore_errors=True)
             raise
-        return AcquiredApk(package, entry, provenance, remote, local, workdir, now)
+        return AcquiredApk(package, entry, provenance, remote, local, workdir, now, passed)
 
     def _run(self, *command: str) -> str:
         """`adb -s <session serial> shell <command>`, only for an exact allowlisted command."""

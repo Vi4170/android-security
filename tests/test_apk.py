@@ -491,7 +491,9 @@ def test_arbitrary_inventory_path_rejected(store, fake, path):
 
 
 def test_pull_takes_no_path_or_arguments():
-    assert list(inspect.signature(DeviceSession.pull_apk).parameters) == ["self", "package"]
+    params = inspect.signature(DeviceSession.pull_apk).parameters
+    assert list(params) == ["self", "package", "integrity"]  # a policy, never a path
+    assert params["integrity"].kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_pull_only_in_apk_sessions_and_no_generic_pull(store, fake):

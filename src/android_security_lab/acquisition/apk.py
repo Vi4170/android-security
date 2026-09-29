@@ -23,6 +23,7 @@ from ..analysis.manifest import ApkError, parse_apk
 from ..authorization import Operation
 from ..authorization.session import DeviceSession, UnsupportedOperation
 from ..device import AdbError
+from ..integrity.policy import IntegrityPolicy
 from ..evidence import Evidence, path_for
 
 KIND = "apk-analysis"
@@ -86,12 +87,14 @@ def validate_apk_file(local: Path, dest: Path | None) -> tuple[dict, list[str]]:
     return apk, []
 
 
-def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True) -> Evidence:
+def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True,
+                integrity: IntegrityPolicy | None = None) -> Evidence:
     """Acquire and analyse the APK of `package`; return hashed evidence (also on failure).
 
     Status: "complete"; "partial" with warnings; "inconsistent" if the manifest names a
     different package; "failed" if the APK is invalid or its manifest unreadable.
-    Denials (scope, inventory) raise AuthorizationDenied and are audited by the session.
+    Denials (scope, inventory, `integrity` policy) raise AuthorizationDenied and are
+    audited by the session; see DeviceSession.pull_apk for the order of the checks.
     """
     if not isinstance(session, DeviceSession) or session.operation is not Operation.APK_ANALYSIS:
         raise UnsupportedOperation("APK analysis needs an apk_analysis DeviceSession")
@@ -101,7 +104,7 @@ def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True) -> E
         session.store.record_audit(when, target.target_id, action, result, reason, operation=op)
 
     try:
-        acquired = session.pull_apk(package)
+        acquired = session.pull_apk(package, integrity=integrity)
     except (AdbError, ValueError, RuntimeError) as exc:
         audit(session.clock(), "APK_ACQUIRED", "failed", f"package={package}; {exc}")
         raise
@@ -138,14 +141,15 @@ def analyze_apk(session: DeviceSession, package: str, *, keep: bool = True) -> E
 
     record = {
         "kind": KIND,
-        "schema": 5,  # 2: "resources"; 3: "xml_resources"; 4: backup/data-extraction
-        # rules; 5: network security config, "not_declared" spelling
+        "schema": 6,  # 2: "resources"; 3: "xml_resources"; 4: backup/data-extraction
+        # rules; 5: network security config, "not_declared" spelling; 6: "integrity"
         "target_id": target.target_id,
         "package": package,
         "collected_at": at.astimezone(timezone.utc).isoformat("T", "microseconds"),
         "status": status,
         "identity": identity(session),
         "inventory": {**acquired.inventory, "record": acquired.inventory_record},
+        "integrity": acquired.integrity,  # None: no integrity policy was required
         "apk": {"remote_path": acquired.remote_path, **apk, "max_size": MAX_APK_SIZE},
         **{key: findings[key] if findings else None
            for key in ("zip", "manifest", "permissions", "components", "flags", "resources",
